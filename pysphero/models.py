@@ -38,14 +38,24 @@ class DetectionParams:
     crop_right: int = 0
 
     # Preprocessing
+    color_channel: str = "gray"  # "gray", "red", "green", "blue", "hsv_s", "hsv_v"
     invert_image: bool = False
-    blur_method: str = "median"  # "none", "median", "gaussian"
-    blur_ksize: int = 5
-    background_correction: str = "none"  # "none", "divide_gaussian", "tophat", "blackhat"
+    background_correction: str = "none"  # "none", "divide_gaussian", "rolling_ball_bright", "rolling_ball_dark", "tophat", "blackhat"
     background_radius: int = 51
+    use_contrast_stretch: bool = False
+    stretch_low_pct: float = 1.0
+    stretch_high_pct: float = 99.0
+    gamma: float = 1.0
     use_clahe: bool = False
     clahe_clip_limit: float = 2.0
     clahe_tile_size: int = 8
+    blur_method: str = "median"  # "none", "median", "gaussian", "bilateral"
+    blur_ksize: int = 5
+    bilateral_sigma_color: float = 35.0
+    bilateral_sigma_space: float = 5.0
+    use_unsharp_mask: bool = False
+    unsharp_radius: float = 2.0
+    unsharp_amount: float = 1.0
 
     # Detection engine
     detector: str = "hough"  # "hough" or "watershed"

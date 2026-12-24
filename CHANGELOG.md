@@ -4,6 +4,20 @@ All notable changes to **PySphero** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-24
+
+### Added
+- **Expanded Image Preprocessing Suite** (organized into 3 clear sections in the *Preproc.* tab + *Reset Preprocessing Defaults* button):
+  - **Color channel extraction**: `Grayscale`, `Red (R)`, `Green (G)`, `Blue (B)`, `HSV Saturation (S)`, `HSV Value (V)` for color optical microscopy, fluorescence, and macroscopy.
+  - **Rolling Ball background subtraction** (`scikit-image`, ImageJ-style) with separate **bright background (OM/TEM)** and **dark background (SEM/darkfield)** modes, downscaled internally for fast execution on large images.
+  - **Robust percentile contrast stretching** (`Low %`–`High %`) and **Gamma correction ($\gamma$)** via fast 8-bit LUT.
+  - **Edge-preserving Bilateral filter** (`cv.bilateralFilter`) with tunable `sigma color` and `sigma space` — ideal for noisy SEM and TEM micrographs without blurring sphere boundaries.
+  - **Unsharp Mask edge sharpening** (`radius`, `amount`) for slightly out-of-focus micrographs.
+- Added **Scott** bin-edge rule to *Histogram bins* and displayed the active bin count directly in the histogram legend.
+
+### Fixed
+- **Bayesian Blocks vs. Freedman-Diaconis histogram binning**: previously, near-duplicate diameters or `N > 600` caused the entire Bayesian Blocks partition to be discarded and silently fall back to Freedman-Diaconis. PySphero now pre-groups diameters onto at most 200 fine bins before calling `astropy.stats.bayesian_blocks(u, counts, fitness="events")` and merges only degenerate ultra-thin edges (`< 1.5%` of span) — yielding fast (~10 ms), tie-safe, truly adaptive Bayesian Blocks across all sample sizes.
+
 ## [0.1.2] - 2026-12-24
 
 ### Changed

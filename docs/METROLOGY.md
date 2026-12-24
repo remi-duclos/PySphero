@@ -71,9 +71,8 @@ $$x_i - r_i \le m \quad \text{or} \quad y_i - r_i \le m \quad \text{or} \quad x_
 
 ### Histograms
 - **Bayesian Blocks** (Astropy) optimizes variable-width bin edges to capture sharp peaks and multimodal distributions.
-- Two built-in safeguards ensure visual and computational stability:
-  1. If Bayesian Blocks creates an ultra-thin bin narrower than `2.5%` of the sample range (which happens when identical diameters cause a huge density spike), PySphero falls back to **Freedman-Diaconis**.
-  2. Above $N = 600$ (where Bayesian Blocks' $O(N^2)$ complexity becomes noticeable), PySphero automatically uses **Freedman-Diaconis** ($O(N)$).
+- To prevent duplicate/tied diameters from creating pathological zero-width density spikes — and to keep execution fast (~10 ms) even for $N > 10\,000$ in batch mode — diameters are finely pre-grouped onto at most `200` unique levels `(u, counts)` before running `bayesian_blocks(u, counts, fitness="events")`. Any residual ultra-thin edge narrower than `1.5%` of the sample range is merged while preserving the rest of the adaptive Bayesian Blocks partition.
+- Uniform-width alternatives are also available: **Freedman-Diaconis**, **Scott**, **Auto (NumPy)**, and **Sturges**.
 
 ### Positive-Support Kernel Density Estimation (KDE)
 Standard Gaussian KDE assigns non-zero probability density to physically impossible negative diameters ($d \le 0$). PySphero provides two boundary-respecting methods (evaluated via `KDEpy.FFTKDE` with `scipy.stats.gaussian_kde` fallback):

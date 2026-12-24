@@ -73,19 +73,42 @@ This guide walks through a complete analysis workflow in **PySphero** and docume
 
 ## 4. Tab 2 — Preprocessing Parameters
 
-Preprocessing runs in this exact order: **RGB → Grayscale → Invert → Background correction → CLAHE → Denoising blur**.
+Preprocessing runs in this exact order: **Color Channel → Invert → Background Correction → Percentile Contrast Stretch & Gamma → CLAHE → Denoising → Unsharp Mask**.
+
+Check **Show preprocessed image (grayscale)** at the top of the tab at any time to inspect the exact grayscale image fed into the detector.
+
+### Channel & Background Correction
 
 | Parameter | Default | Options / Range | Description & Guidance |
 | --- | --- | --- | --- |
-| **Invert grayscale intensity (255 - I)** | Off | Checked / Unchecked | Inverts image intensity. Useful for switching between brightfield (dark spheres on bright background) and darkfield / SEM secondary-electron images (bright spheres on dark background). |
-| **Background correction** | `None` | `None`, `Gaussian flat-field division`, `White top-hat`, `Black-hat` | Corrects uneven illumination or shading across the field of view:<br>• **Gaussian flat-field division**: divides the image by a heavily blurred background estimate — ideal for optical vignetting or SEM illumination gradients without altering particle polarity.<br>• **White top-hat**: isolates **bright** spheres smaller than *Background radius* on an uneven dark background.<br>• **Black-hat**: isolates **dark** spheres smaller than *Background radius* on an uneven bright background (outputs bright particles on a dark background). |
-| **Background radius** | `51 px` | `5` – `301 px` (odd) | Spatial scale of background estimation. Set this **larger than your largest sphere diameter** (e.g., `2×` to `3×` max diameter) so large spheres are not subtracted into the background. |
-| **Enable CLAHE (local contrast)** | Off | Checked / Unchecked | Contrast Limited Adaptive Histogram Equalization. Enhances faint particle edges when contrast varies locally across the image. Can amplify background noise if set too high. |
+| **Color channel** | `Grayscale (luminance)` | `Gray`, `R`, `G`, `B`, `HSV-S`, `HSV-V` | Extracts a single color channel before processing. Very effective on color optical micrographs, fluorescence images, stained samples, or macro photos where one channel carries much higher contrast than grayscale luminance. |
+| **Invert intensity (255 - I)** | Off | Checked / Unchecked | Inverts image intensity. Useful for switching between brightfield (dark spheres on bright background) and darkfield / SEM secondary-electron images (bright spheres on dark background). |
+| **Background** | `None` | `None`, `Gaussian flat-field division`, `Rolling ball (bright bg)`, `Rolling ball (dark bg)`, `White top-hat`, `Black-hat` | Corrects uneven illumination or shading across the field of view:<br>• **Gaussian flat-field division**: divides the image by a heavily blurred background estimate — ideal for optical vignetting or SEM shading without changing polarity.<br>• **Rolling ball (bright background — OM/TEM)**: ImageJ-style rolling-ball subtraction keeping dark spheres on a uniform bright background (downscaled internally for speed).<br>• **Rolling ball (dark background — SEM/darkfield)**: ImageJ-style rolling-ball subtraction keeping bright spheres on a uniform dark background.<br>• **White top-hat**: isolates **bright** spheres smaller than *Background radius* on an uneven dark background.<br>• **Black-hat**: isolates **dark** spheres smaller than *Background radius* on an uneven bright background (outputs bright particles on a dark background). |
+| **Background radius** | `51 px` | `5` – `301 px` (odd) | Spatial scale of background estimation. Set this **larger than your largest sphere diameter** (`2×` to `3×` max diameter) so large spheres are not absorbed into the background. |
+
+### Contrast Stretch, Gamma & CLAHE
+
+| Parameter | Default | Range | Description & Guidance |
+| --- | --- | --- | --- |
+| **Percentile contrast stretching** | Off | Checked / Unchecked | Linearly rescales pixel intensities between **Low percentile** and **High percentile** to `[0, 255]`. Ideal for low-contrast TEM/OM micrographs or 16-bit TIFFs containing outlier hot pixels, without introducing local CLAHE halos. |
+| **Low / High percentile** | `1.0%` / `99.0%` | `0.0–49.0%` / `50.0–100.0%` | Clipping percentiles for contrast stretching. |
+| **Gamma (γ)** | `1.00` | `0.10` – `5.00` | Non-linear tone adjustment (`< 1` brightens dark midtones, `> 1` darkens bright midtones, `1.00` = disabled). |
+| **Enable CLAHE (local adaptive contrast)** | Off | Checked / Unchecked | Contrast Limited Adaptive Histogram Equalization. Enhances faint particle edges when contrast varies locally across the image. |
 | **CLAHE clip limit** | `2.0` | `0.2` – `20.0` | Contrast amplification cap. Start between `1.5` and `3.0`. |
-| **CLAHE tile grid** | `8` | `2` – `32` | Number of local tiles per axis (`8` = 8×8 grid). Smaller values give smoother global adaptation; larger values adapt more locally. |
-| **Denoising filter** | `Median` | `Median`, `Gaussian`, `None` | Reduces sensor / salt-and-pepper noise before edge or threshold detection:<br>• **Median**: preserves sharp circular edges while removing impulse noise (recommended default).<br>• **Gaussian**: smooths smoothly, useful for noisy SEM/TEM images.<br>• **None**: recommended when measuring very small spheres (`radius < 4 px`) that a blur kernel could erase. |
-| **Blur kernel size** | `5 px` | `3` – `31 px` (odd) | Kernel diameter in pixels. Use `3 px` for small spheres (`r = 3–10 px`), `5–7 px` for medium/noisy micrographs. |
-| **Show preprocessed image (grayscale)** | Off | Checked / Unchecked | Displays the exact preprocessed grayscale image fed into the detector instead of the original RGB image. Very helpful while tuning background correction, CLAHE, or blur. |
+| **CLAHE tile grid** | `8` | `2` – `32` | Number of local tiles per axis (`8` = 8×8 grid). |
+
+### Denoising & Edge Sharpening
+
+| Parameter | Default | Options / Range | Description & Guidance |
+| --- | --- | --- | --- |
+| **Denoising filter** | `Median` | `Median`, `Gaussian`, `Bilateral`, `None` | Reduces noise before edge or threshold detection:<br>• **Median**: preserves sharp circular edges while removing impulse noise (recommended default).<br>• **Gaussian**: smooth isotropic blur.<br>• **Bilateral (edge-preserving, SEM/TEM)**: smooths noisy grain interiors and background **while keeping sharp circular edges intact** — ideal for noisy SEM/TEM micrographs.<br>• **None**: recommended when measuring very small spheres (`radius < 4 px`). |
+| **Kernel size** | `5 px` | `3` – `31 px` (odd) | Filter kernel diameter in pixels (capped at `15 px` for Bilateral to remain fast). |
+| **Bilateral σ color** | `35.0` | `1.0` – `200.0` | Intensity similarity threshold for Bilateral filtering (larger = stronger smoothing of flat areas). |
+| **Bilateral σ space** | `5.0` | `1.0` – `50.0` | Spatial spread in pixels for Bilateral filtering. |
+| **Enable Unsharp Mask (sharpen edges)** | Off | Checked / Unchecked | Enhances edge contrast (`I + amount × (I - GaussianBlur(I))`) — particularly effective on slightly out-of-focus optical micrographs before Hough detection. |
+| **Unsharp radius (σ)** | `2.0 px` | `0.3` – `15.0 px` | Gaussian blur scale of the unsharp mask. |
+| **Unsharp amount** | `1.00` | `0.10` – `5.00` | Sharpening strength (`0.5–1.5` is usually plenty). |
+| **Reset Preprocessing Defaults** | — | Button | Restores all preprocessing controls to their clean defaults. |
 
 ---
 
@@ -154,7 +177,7 @@ Changes in this tab **only re-render the distribution plot** (detection is not r
 | Parameter | Default | Options / Range | Description & Guidance |
 | --- | --- | --- | --- |
 | **Weighting** | `Number + Volume` | `Number + Volume`, `Number only (Dn)`, `Volume only (Dv)` | Displays number-weighted distribution ($D_n$), volume-weighted distribution ($D_v$, weighted by $d^3$ for comparison with laser diffraction), or both overlaid. |
-| **Histogram bins** | `Bayesian Blocks` | `Bayesian Blocks`, `Freedman-Diaconis`, `Auto`, `Sturges` | Bin-edge strategy. **Bayesian Blocks** adapts bin widths to local density (great for multimodal samples, with a guard against degenerate thin bins and automatic switch to Freedman-Diaconis for $N > 600$ to keep UI fast). |
+| **Histogram bins** | `Bayesian Blocks` | `Bayesian Blocks`, `Freedman-Diaconis`, `Scott`, `Auto`, `Sturges` | Bin-edge strategy. **Bayesian Blocks** creates adaptive variable-width bins that match local density (great for multimodal samples, using tie-safe fine pre-grouping so it stays fast and spike-free at any sample size $N$). The active bin count is shown in the legend. |
 | **KDE bandwidth** | `Silverman` | `Silverman (unimodal)`, `ISJ (multimodal)` | Kernel density bandwidth selector. Use **Silverman** for unimodal/broad distributions and **ISJ (Improved Sheather-Jones)** for multimodal distributions (e.g., bimodal powder blends). |
 | **KDE boundary (d > 0)** | `Log-space` | `Log-space`, `Zero reflection`, `Standard` | Enforces physical positivity ($d > 0$) so the density curve never leaks into negative diameters. **Log-space** is recommended for right-skewed / log-normal particle distributions. See [METROLOGY.md](METROLOGY.md). |
 | **Min sample warning N** | `200 obj.` | `10` – `5000 obj.` | Displays an alert badge when valid particle count $N$ is below this threshold (e.g., ISO 13322-1 recommends hundreds to thousands of particles to stabilize $D_{90}$ and $D_{v90}$). |

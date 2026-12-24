@@ -409,54 +409,164 @@ class MainWindow(QMainWindow):
         w = QWidget()
         vbox = QVBoxLayout(w)
 
-        grp_pre = QGroupBox("Image Preprocessing")
-        form = QFormLayout(grp_pre)
+        top_row = QHBoxLayout()
+        self.chk_show_preproc = QCheckBox("Show preprocessed image (grayscale)")
+        self.chk_show_preproc.setToolTip(
+            "Inspect the exact preprocessed grayscale image passed to the detector."
+        )
+        self.chk_show_preproc.stateChanged.connect(self._redraw_image_only)
+        top_row.addWidget(self.chk_show_preproc)
+        top_row.addStretch(1)
+        vbox.addLayout(top_row)
 
-        self.chk_invert = QCheckBox("Invert grayscale intensity (255 - I)")
+        # Group 1: Channel & Background
+        grp_bg = QGroupBox("Channel & Background Correction")
+        fb = QFormLayout(grp_bg)
+
+        self.cmb_channel = QComboBox()
+        self.cmb_channel.addItem("Grayscale (luminance)", "gray")
+        self.cmb_channel.addItem("Red channel (R)", "red")
+        self.cmb_channel.addItem("Green channel (G)", "green")
+        self.cmb_channel.addItem("Blue channel (B)", "blue")
+        self.cmb_channel.addItem("HSV Saturation (S)", "hsv_s")
+        self.cmb_channel.addItem("HSV Value (V)", "hsv_v")
+        self.cmb_channel.setToolTip(
+            "Extract a specific color channel (useful for color OM, fluorescence, or macro images)."
+        )
+        self.cmb_channel.currentIndexChanged.connect(self._schedule_recompute)
+        fb.addRow("Color channel:", self.cmb_channel)
+
+        self.chk_invert = QCheckBox("Invert intensity (255 - I)")
         self.chk_invert.stateChanged.connect(self._schedule_recompute)
-        form.addRow(self.chk_invert)
+        fb.addRow(self.chk_invert)
 
         self.cmb_bg = QComboBox()
         self.cmb_bg.addItem("None", "none")
         self.cmb_bg.addItem("Gaussian flat-field division (uneven shading)", "divide_gaussian")
+        self.cmb_bg.addItem("Rolling ball (bright background — OM/TEM)", "rolling_ball_bright")
+        self.cmb_bg.addItem("Rolling ball (dark background — SEM/darkfield)", "rolling_ball_dark")
         self.cmb_bg.addItem("White top-hat (bright particles)", "tophat")
         self.cmb_bg.addItem("Black-hat (dark particles)", "blackhat")
         self.cmb_bg.currentIndexChanged.connect(self._schedule_recompute)
-        form.addRow("Background correction:", self.cmb_bg)
+        fb.addRow("Background:", self.cmb_bg)
 
         self.spn_bg_radius = self._make_int_spin(5, 301, 51, " px", step=2)
-        form.addRow("Background radius:", self.spn_bg_radius)
+        self.spn_bg_radius.setToolTip("Set larger than your largest sphere diameter (2x-3x max diameter).")
+        fb.addRow("Background radius:", self.spn_bg_radius)
+        vbox.addWidget(grp_bg)
 
-        self.chk_clahe = QCheckBox("Enable CLAHE (local contrast)")
+        # Group 2: Contrast & Gamma
+        grp_con = QGroupBox("Contrast Stretch, Gamma & CLAHE")
+        fc = QFormLayout(grp_con)
+
+        self.chk_stretch = QCheckBox("Percentile contrast stretching")
+        self.chk_stretch.setToolTip(
+            "Linearly stretches intensities between low and high percentiles (great for low-contrast or 16-bit images)."
+        )
+        self.chk_stretch.stateChanged.connect(self._schedule_recompute)
+        fc.addRow(self.chk_stretch)
+
+        self.spn_stretch_lo = QDoubleSpinBox()
+        self.spn_stretch_lo.setRange(0.0, 49.0)
+        self.spn_stretch_lo.setDecimals(1)
+        self.spn_stretch_lo.setSingleStep(0.5)
+        self.spn_stretch_lo.setValue(1.0)
+        self.spn_stretch_lo.setSuffix(" %")
+        self.spn_stretch_lo.valueChanged.connect(self._schedule_recompute)
+        fc.addRow("Low percentile:", self.spn_stretch_lo)
+
+        self.spn_stretch_hi = QDoubleSpinBox()
+        self.spn_stretch_hi.setRange(50.0, 100.0)
+        self.spn_stretch_hi.setDecimals(1)
+        self.spn_stretch_hi.setSingleStep(0.5)
+        self.spn_stretch_hi.setValue(99.0)
+        self.spn_stretch_hi.setSuffix(" %")
+        self.spn_stretch_hi.valueChanged.connect(self._schedule_recompute)
+        fc.addRow("High percentile:", self.spn_stretch_hi)
+
+        self.spn_gamma = QDoubleSpinBox()
+        self.spn_gamma.setRange(0.10, 5.00)
+        self.spn_gamma.setDecimals(2)
+        self.spn_gamma.setSingleStep(0.10)
+        self.spn_gamma.setValue(1.00)
+        self.spn_gamma.setToolTip("Gamma correction (< 1 brightens midtones, > 1 darkens midtones, 1.0 = off).")
+        self.spn_gamma.valueChanged.connect(self._schedule_recompute)
+        fc.addRow("Gamma (γ):", self.spn_gamma)
+
+        self.chk_clahe = QCheckBox("Enable CLAHE (local adaptive contrast)")
         self.chk_clahe.stateChanged.connect(self._schedule_recompute)
-        form.addRow(self.chk_clahe)
+        fc.addRow(self.chk_clahe)
 
         self.spn_clahe_clip = QDoubleSpinBox()
         self.spn_clahe_clip.setRange(0.2, 20.0)
         self.spn_clahe_clip.setSingleStep(0.5)
         self.spn_clahe_clip.setValue(2.0)
         self.spn_clahe_clip.valueChanged.connect(self._schedule_recompute)
-        form.addRow("CLAHE clip limit:", self.spn_clahe_clip)
+        fc.addRow("CLAHE clip limit:", self.spn_clahe_clip)
 
         self.spn_clahe_tile = self._make_int_spin(2, 32, 8)
-        form.addRow("CLAHE tile grid:", self.spn_clahe_tile)
+        fc.addRow("CLAHE tile grid:", self.spn_clahe_tile)
+        vbox.addWidget(grp_con)
+
+        # Group 3: Denoising & Edge Sharpening
+        grp_den = QGroupBox("Denoising & Edge Sharpening")
+        fd = QFormLayout(grp_den)
 
         self.cmb_blur = QComboBox()
         self.cmb_blur.addItem("Median (recommended)", "median")
         self.cmb_blur.addItem("Gaussian", "gaussian")
+        self.cmb_blur.addItem("Bilateral (edge-preserving, SEM/TEM)", "bilateral")
         self.cmb_blur.addItem("None (tiny particles)", "none")
         self.cmb_blur.currentIndexChanged.connect(self._schedule_recompute)
-        form.addRow("Denoising filter:", self.cmb_blur)
+        fd.addRow("Denoising filter:", self.cmb_blur)
 
         self.spn_blur_k = self._make_int_spin(3, 31, 5, " px", step=2)
-        form.addRow("Blur kernel size:", self.spn_blur_k)
+        fd.addRow("Kernel size:", self.spn_blur_k)
 
-        self.chk_show_preproc = QCheckBox("Show preprocessed image (grayscale)")
-        self.chk_show_preproc.setToolTip("Inspect the exact preprocessed image passed to the detector.")
-        self.chk_show_preproc.stateChanged.connect(self._redraw_image_only)
-        form.addRow(self.chk_show_preproc)
+        self.spn_bilat_color = QDoubleSpinBox()
+        self.spn_bilat_color.setRange(1.0, 200.0)
+        self.spn_bilat_color.setDecimals(1)
+        self.spn_bilat_color.setSingleStep(5.0)
+        self.spn_bilat_color.setValue(35.0)
+        self.spn_bilat_color.setToolTip("Bilateral intensity sigma (larger = stronger flat-region smoothing).")
+        self.spn_bilat_color.valueChanged.connect(self._schedule_recompute)
+        fd.addRow("Bilateral σ color:", self.spn_bilat_color)
 
-        vbox.addWidget(grp_pre)
+        self.spn_bilat_space = QDoubleSpinBox()
+        self.spn_bilat_space.setRange(1.0, 50.0)
+        self.spn_bilat_space.setDecimals(1)
+        self.spn_bilat_space.setSingleStep(1.0)
+        self.spn_bilat_space.setValue(5.0)
+        self.spn_bilat_space.setToolTip("Bilateral spatial sigma in pixels.")
+        self.spn_bilat_space.valueChanged.connect(self._schedule_recompute)
+        fd.addRow("Bilateral σ space:", self.spn_bilat_space)
+
+        self.chk_unsharp = QCheckBox("Enable Unsharp Mask (sharpen edges)")
+        self.chk_unsharp.setToolTip("Boosts edge sharpness for slightly out-of-focus spheres.")
+        self.chk_unsharp.stateChanged.connect(self._schedule_recompute)
+        fd.addRow(self.chk_unsharp)
+
+        self.spn_unsharp_r = QDoubleSpinBox()
+        self.spn_unsharp_r.setRange(0.3, 15.0)
+        self.spn_unsharp_r.setDecimals(1)
+        self.spn_unsharp_r.setSingleStep(0.5)
+        self.spn_unsharp_r.setValue(2.0)
+        self.spn_unsharp_r.setSuffix(" px")
+        self.spn_unsharp_r.valueChanged.connect(self._schedule_recompute)
+        fd.addRow("Unsharp radius (σ):", self.spn_unsharp_r)
+
+        self.spn_unsharp_amt = QDoubleSpinBox()
+        self.spn_unsharp_amt.setRange(0.1, 5.0)
+        self.spn_unsharp_amt.setDecimals(2)
+        self.spn_unsharp_amt.setSingleStep(0.2)
+        self.spn_unsharp_amt.setValue(1.0)
+        self.spn_unsharp_amt.valueChanged.connect(self._schedule_recompute)
+        fd.addRow("Unsharp amount:", self.spn_unsharp_amt)
+        vbox.addWidget(grp_den)
+
+        btn_reset_pre = QPushButton("Reset Preprocessing Defaults")
+        btn_reset_pre.clicked.connect(self._reset_preprocessing)
+        vbox.addWidget(btn_reset_pre)
         vbox.addStretch(1)
         return w
 
@@ -638,6 +748,7 @@ class MainWindow(QMainWindow):
         self.cmb_bins = QComboBox()
         self.cmb_bins.addItem("Bayesian Blocks (adaptive)", "blocks")
         self.cmb_bins.addItem("Freedman-Diaconis", "fd")
+        self.cmb_bins.addItem("Scott", "scott")
         self.cmb_bins.addItem("Auto (NumPy)", "auto")
         self.cmb_bins.addItem("Sturges", "sturges")
         self.cmb_bins.currentIndexChanged.connect(self._redraw_distribution_only)
@@ -960,14 +1071,24 @@ class MainWindow(QMainWindow):
             crop_bottom=int(self.spn_crop_bottom.value()),
             crop_left=int(self.spn_crop_left.value()),
             crop_right=int(self.spn_crop_right.value()),
+            color_channel=str(self.cmb_channel.currentData()),
             invert_image=bool(self.chk_invert.isChecked()),
-            blur_method=str(self.cmb_blur.currentData()),
-            blur_ksize=int(self.spn_blur_k.value()),
             background_correction=str(self.cmb_bg.currentData()),
             background_radius=int(self.spn_bg_radius.value()),
+            use_contrast_stretch=bool(self.chk_stretch.isChecked()),
+            stretch_low_pct=float(self.spn_stretch_lo.value()),
+            stretch_high_pct=float(self.spn_stretch_hi.value()),
+            gamma=float(self.spn_gamma.value()),
             use_clahe=bool(self.chk_clahe.isChecked()),
             clahe_clip_limit=float(self.spn_clahe_clip.value()),
             clahe_tile_size=int(self.spn_clahe_tile.value()),
+            blur_method=str(self.cmb_blur.currentData()),
+            blur_ksize=int(self.spn_blur_k.value()),
+            bilateral_sigma_color=float(self.spn_bilat_color.value()),
+            bilateral_sigma_space=float(self.spn_bilat_space.value()),
+            use_unsharp_mask=bool(self.chk_unsharp.isChecked()),
+            unsharp_radius=float(self.spn_unsharp_r.value()),
+            unsharp_amount=float(self.spn_unsharp_amt.value()),
             detector=str(self.cmb_detector.currentData()),
             hough_dp=float(self.spn_dp.value()),
             hough_min_dist=float(self.spn_min_dist.value()),
@@ -1009,14 +1130,24 @@ class MainWindow(QMainWindow):
             self.spn_crop_bottom.setValue(p.crop_bottom)
             self.spn_crop_left.setValue(p.crop_left)
             self.spn_crop_right.setValue(p.crop_right)
+            self._set_combo_data(self.cmb_channel, p.color_channel)
             self.chk_invert.setChecked(p.invert_image)
-            self._set_combo_data(self.cmb_blur, p.blur_method)
-            self.spn_blur_k.setValue(p.blur_ksize)
             self._set_combo_data(self.cmb_bg, p.background_correction)
             self.spn_bg_radius.setValue(p.background_radius)
+            self.chk_stretch.setChecked(p.use_contrast_stretch)
+            self.spn_stretch_lo.setValue(p.stretch_low_pct)
+            self.spn_stretch_hi.setValue(p.stretch_high_pct)
+            self.spn_gamma.setValue(p.gamma)
             self.chk_clahe.setChecked(p.use_clahe)
             self.spn_clahe_clip.setValue(p.clahe_clip_limit)
             self.spn_clahe_tile.setValue(p.clahe_tile_size)
+            self._set_combo_data(self.cmb_blur, p.blur_method)
+            self.spn_blur_k.setValue(p.blur_ksize)
+            self.spn_bilat_color.setValue(p.bilateral_sigma_color)
+            self.spn_bilat_space.setValue(p.bilateral_sigma_space)
+            self.chk_unsharp.setChecked(p.use_unsharp_mask)
+            self.spn_unsharp_r.setValue(p.unsharp_radius)
+            self.spn_unsharp_amt.setValue(p.unsharp_amount)
             self._set_combo_data(self.cmb_detector, p.detector)
             self.detector_stack.setCurrentIndex(1 if p.detector == "watershed" else 0)
             self.spn_dp.setValue(p.hough_dp)
@@ -1123,6 +1254,31 @@ class MainWindow(QMainWindow):
         self.spn_crop_left.setValue(0)
         self.spn_crop_right.setValue(0)
         self._suppress_signals = False
+        self.run_analysis()
+
+    def _reset_preprocessing(self) -> None:
+        self._suppress_signals = True
+        try:
+            self._set_combo_data(self.cmb_channel, "gray")
+            self.chk_invert.setChecked(False)
+            self._set_combo_data(self.cmb_bg, "none")
+            self.spn_bg_radius.setValue(51)
+            self.chk_stretch.setChecked(False)
+            self.spn_stretch_lo.setValue(1.0)
+            self.spn_stretch_hi.setValue(99.0)
+            self.spn_gamma.setValue(1.0)
+            self.chk_clahe.setChecked(False)
+            self.spn_clahe_clip.setValue(2.0)
+            self.spn_clahe_tile.setValue(8)
+            self._set_combo_data(self.cmb_blur, "median")
+            self.spn_blur_k.setValue(5)
+            self.spn_bilat_color.setValue(35.0)
+            self.spn_bilat_space.setValue(5.0)
+            self.chk_unsharp.setChecked(False)
+            self.spn_unsharp_r.setValue(2.0)
+            self.spn_unsharp_amt.setValue(1.0)
+        finally:
+            self._suppress_signals = False
         self.run_analysis()
 
     # ------------------------------------------------------------------

@@ -17,8 +17,9 @@ build/
 Thumbs.db
 desktop.ini
 
-# Local tests (not published to GitHub)
+# Local tests & AI agent context (not published to GitHub)
 tests/
+AGENTS.md
 
 # User outputs
 exports/

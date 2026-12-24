@@ -1,6 +1,6 @@
 # PySphero
 
-[![Version](https://img.shields.io/badge/version-0.1.2-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.2.0-blue.svg)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776ab.svg)](pyproject.toml)
 [![GUI](https://img.shields.io/badge/GUI-PySide6%20(Qt6)-41cd52.svg)](requirements.txt)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -39,7 +39,7 @@ Built with Python, OpenCV, scikit-image, Astropy, KDEpy, and PySide6, PySphero c
 - **Dual Detection Engines**:
   - **Circular Hough ALT (`cv.HOUGH_GRADIENT_ALT`)** with full sub-pixel floating-point radii.
   - **Distance-Transform Watershed (`scikit-image`)** with Otsu / Adaptive / Manual thresholding, internal reflection hole-filling, touching-sphere splitting, and **circularity / eccentricity** filtering.
-- **Flexible Preprocessing & Artifact Rejection**: grayscale inversion, Gaussian flat-field shading correction, top-hat / black-hat, CLAHE, configurable denoising, border-effect exclusion, local disk-vs-ring contrast filtering, and geometric overlap NMS.
+- **Rich Preprocessing & Artifact Rejection**: color channel selection (`Gray`/`R`/`G`/`B`/`HSV`), grayscale inversion, background correction (Gaussian flat-field, ImageJ-style Rolling Ball bright/dark, top-hat/black-hat), percentile contrast stretching & Gamma, CLAHE, denoising (Median, Gaussian, edge-preserving Bilateral), Unsharp Mask sharpening, border-effect exclusion, local contrast filtering, and geometric overlap NMS.
 - **Complete Granulometry Metrology**:
   - **Number-weighted**: $N$, $d_{\text{mean}}$, $\sigma$ (`ddof=1`), CV %, $D_{n10}$, $D_{n50}$, $D_{n90}$, $\text{Span}_n$.
   - **Volume-weighted ($d^3$)**: $D_{v10}$, $D_{v50}$, $D_{v90}$, $\text{Span}_v$, Sauter $D[3,2]$, De Brouckere $D[4,3]$.

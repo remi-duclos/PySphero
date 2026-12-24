@@ -1,6 +1,6 @@
 [project]
 name = "pysphero"
-version = "0.1.2"
+version = "0.2.0"
 description = "PySphero — Fast PySide6 desktop app for automated size distribution analysis of spherical particles in microscopy and macroscopy images."
 readme = "README.md"
 license = {text = "MIT"}

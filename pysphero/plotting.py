@@ -243,6 +243,7 @@ def draw_distribution(
         return
 
     edges = compute_histogram_edges(diameters, method=params.hist_bins)
+    n_bins = max(1, int(edges.size) - 1)
     mode = params.dist_mode
 
     if mode in {"number", "both"}:
@@ -254,7 +255,7 @@ def draw_distribution(
             color="#1f77b4",
             edgecolor="#144e78",
             alpha=0.35,
-            label="Histogram (Number)",
+            label=f"Histogram (Number, {n_bins} bins)",
         )
         x_kde, y_kde = compute_bounded_kde(
             diameters,
@@ -276,7 +277,7 @@ def draw_distribution(
             color="#e65100",
             edgecolor="#bf360c",
             alpha=0.28 if mode == "both" else 0.38,
-            label="Histogram (Volume)",
+            label=f"Histogram (Volume, {n_bins} bins)",
         )
         xv_kde, yv_kde = compute_bounded_kde(
             diameters,

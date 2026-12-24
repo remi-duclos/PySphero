@@ -12,6 +12,7 @@ from scipy import ndimage as ndi
 from skimage.feature import peak_local_max
 from skimage.measure import regionprops
 from skimage.morphology import disk, opening
+from skimage.restoration import rolling_ball
 from skimage.segmentation import watershed
 
 from .image_io import crop_image, extract_scale_from_metadata, load_image_rgb
@@ -24,14 +25,46 @@ def _make_odd(value: int, minimum: int = 3) -> int:
     return v if v % 2 == 1 else v + 1
 
 
-def preprocess_image(roi_rgb: np.ndarray, params: DetectionParams) -> np.ndarray:
-    """Convert RGB ROI to grayscale and apply configured preprocessing filters."""
-    gray = cv.cvtColor(roi_rgb, cv.COLOR_RGB2GRAY)
+def _extract_channel(roi_rgb: np.ndarray, channel: str) -> np.ndarray:
+    """Extract a single 8-bit intensity channel from an RGB ROI."""
+    if channel == "red":
+        return roi_rgb[:, :, 0].copy()
+    if channel == "green":
+        return roi_rgb[:, :, 1].copy()
+    if channel == "blue":
+        return roi_rgb[:, :, 2].copy()
+    if channel == "hsv_s":
+        return cv.cvtColor(roi_rgb, cv.COLOR_RGB2HSV)[:, :, 1]
+    if channel == "hsv_v":
+        return cv.cvtColor(roi_rgb, cv.COLOR_RGB2HSV)[:, :, 2]
+    return cv.cvtColor(roi_rgb, cv.COLOR_RGB2GRAY)
 
+
+def _estimate_rolling_ball_bg(img_u8: np.ndarray, radius: int) -> np.ndarray:
+    """Estimate smooth rolling-ball background with automatic downscaling for speed on large images."""
+    h, w = img_u8.shape[:2]
+    max_dim = max(h, w)
+    if max_dim > 600:
+        scale = 600.0 / float(max_dim)
+        sw = max(16, int(round(w * scale)))
+        sh = max(16, int(round(h * scale)))
+        small = cv.resize(img_u8, (sw, sh), interpolation=cv.INTER_AREA)
+        r_small = max(3, int(round(radius * scale)))
+        bg_small = rolling_ball(small, radius=r_small).astype(np.float32)
+        return cv.resize(bg_small, (w, h), interpolation=cv.INTER_LINEAR)
+    return rolling_ball(img_u8, radius=max(3, int(radius))).astype(np.float32)
+
+
+def preprocess_image(roi_rgb: np.ndarray, params: DetectionParams) -> np.ndarray:
+    """Extract channel and apply configured preprocessing filters in metrologically sound order."""
+    # 1. Color channel extraction
+    gray = _extract_channel(roi_rgb, params.color_channel)
+
+    # 2. Optional inversion
     if params.invert_image:
         gray = 255 - gray
 
-    # Illumination / uneven background correction (OM vignetting or SEM/TEM shading)
+    # 3. Illumination / uneven background correction (OM vignetting or SEM/TEM shading)
     bg_mode = params.background_correction
     if bg_mode != "none":
         radius = _make_odd(params.background_radius, minimum=5)
@@ -51,6 +84,17 @@ def preprocess_image(roi_rgb: np.ndarray, params: DetectionParams) -> np.ndarray
             median_bg = float(np.median(bg))
             corrected = (gray.astype(np.float32) / np.maximum(bg, 1.0)) * median_bg
             gray = np.clip(corrected, 0, 255).astype(np.uint8)
+        elif bg_mode == "rolling_ball_bright":
+            # ImageJ-style rolling ball for brightfield (dark spheres on uneven bright background)
+            inv = 255 - gray
+            bg_inv = _estimate_rolling_ball_bg(inv, radius)
+            corr = 255.0 - np.clip(inv.astype(np.float32) - bg_inv, 0.0, 255.0)
+            gray = np.clip(corr, 0, 255).astype(np.uint8)
+        elif bg_mode == "rolling_ball_dark":
+            # ImageJ-style rolling ball for darkfield / SEM (bright spheres on uneven dark background)
+            bg = _estimate_rolling_ball_bg(gray, radius)
+            corr = np.clip(gray.astype(np.float32) - bg, 0.0, 255.0)
+            gray = corr.astype(np.uint8)
         elif bg_mode == "tophat":
             kernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, (radius, radius))
             gray = cv.morphologyEx(gray, cv.MORPH_TOPHAT, kernel)
@@ -58,14 +102,30 @@ def preprocess_image(roi_rgb: np.ndarray, params: DetectionParams) -> np.ndarray
             kernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, (radius, radius))
             gray = cv.morphologyEx(gray, cv.MORPH_BLACKHAT, kernel)
 
-    # Local adaptive contrast enhancement (CLAHE)
+    # 4. Robust percentile contrast stretching & Gamma correction
+    if params.use_contrast_stretch:
+        lo_p = max(0.0, min(49.0, float(params.stretch_low_pct)))
+        hi_p = max(lo_p + 0.5, min(100.0, float(params.stretch_high_pct)))
+        v_lo, v_hi = [float(v) for v in np.percentile(gray, [lo_p, hi_p])]
+        if v_hi > v_lo + 1e-6:
+            stretched = (gray.astype(np.float32) - v_lo) / (v_hi - v_lo) * 255.0
+            gray = np.clip(stretched, 0, 255).astype(np.uint8)
+
+    gamma = max(0.05, float(params.gamma))
+    if abs(gamma - 1.0) > 1e-3:
+        lut = np.clip(((np.arange(256, dtype=np.float32) / 255.0) ** gamma) * 255.0, 0, 255).astype(
+            np.uint8
+        )
+        gray = cv.LUT(gray, lut)
+
+    # 5. Local adaptive contrast enhancement (CLAHE)
     if params.use_clahe:
         tile = max(2, int(params.clahe_tile_size))
         clip = max(0.1, float(params.clahe_clip_limit))
         clahe = cv.createCLAHE(clipLimit=clip, tileGridSize=(tile, tile))
         gray = clahe.apply(gray)
 
-    # Configurable denoising (can be disabled to avoid erasing very small spheres)
+    # 6. Configurable denoising (including edge-preserving Bilateral filter)
     blur = params.blur_method
     ksize = int(params.blur_ksize)
     if blur != "none" and ksize >= 3:
@@ -74,6 +134,21 @@ def preprocess_image(roi_rgb: np.ndarray, params: DetectionParams) -> np.ndarray
             gray = cv.medianBlur(gray, k)
         elif blur == "gaussian":
             gray = cv.GaussianBlur(gray, (k, k), 0)
+        elif blur == "bilateral":
+            d_bilat = min(k, 15)
+            sigma_c = max(1.0, float(params.bilateral_sigma_color))
+            sigma_s = max(1.0, float(params.bilateral_sigma_space))
+            gray = cv.bilateralFilter(gray, d=d_bilat, sigmaColor=sigma_c, sigmaSpace=sigma_s)
+
+    # 7. Optional edge sharpening (Unsharp Mask for slightly out-of-focus spheres)
+    if params.use_unsharp_mask:
+        sigma = max(0.3, float(params.unsharp_radius))
+        amount = max(0.0, float(params.unsharp_amount))
+        if amount > 0.0:
+            g_f = gray.astype(np.float32)
+            blurred = cv.GaussianBlur(g_f, (0, 0), sigmaX=sigma)
+            sharp = g_f + amount * (g_f - blurred)
+            gray = np.clip(sharp, 0, 255).astype(np.uint8)
 
     return gray
 
