@@ -1,0 +1,9 @@
+PySide6-Essentials>=6.7
+opencv-python>=4.9
+numpy>=1.26
+scipy>=1.12
+matplotlib>=3.8
+scikit-image>=0.22
+Pillow>=10.0
+astropy>=6.0
+KDEpy>=1.1
