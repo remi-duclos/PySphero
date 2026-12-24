@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction, QColor
+from PySide6.QtGui import QAction, QColor, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -42,7 +42,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import __version__
+from .. import __version__, get_asset_path
 from ..detection import analyze_image_array, is_touching_border
 from ..export import export_batch_result, export_single_result
 from ..image_io import extract_scale_from_metadata, list_images_in_folder, load_image_rgb
@@ -170,6 +170,14 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"PySphero v{__version__} — Spherical Particle Size Analysis")
         self.resize(1480, 900)
         self.setStyleSheet(STYLESHEET)
+
+        # Application window icon (multi-size .ico on Windows, PNG fallback)
+        ico_path = get_asset_path("pysphero.ico")
+        png_path = get_asset_path("pysphero_logo.png")
+        if ico_path.exists():
+            self.setWindowIcon(QIcon(str(ico_path)))
+        elif png_path.exists():
+            self.setWindowIcon(QIcon(str(png_path)))
 
         # Circle overlay style (visual preview & PNG export)
         self._circle_color: str = "#39ff14"

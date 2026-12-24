@@ -24,9 +24,9 @@ This guide walks through a complete analysis workflow in **PySphero** and docume
 ## 1. Typical Workflow (5 Minutes)
 
 1. **Launch PySphero** (`launch.bat` on Windows or `python run.py`).
-2. **Open a representative image** (`Ctrl+O` or **Open Image…**). You can test with `examples/demo_OM_01.png` (run `python examples/generate_demo_images.py` if needed).
+2. **Open a representative image** (`Ctrl+O` or **Open Image…**). You can test immediately with `examples/OM_emulsion_droplets.bmp` or `examples/SEM_capsules.png`.
 3. **Set the spatial scale** in the **Scale** tab: select a saved preset, click **Apply Metadata** if TIFF/ImageJ/OME resolution tags were detected, or click **Calibrate (2 clicks)** and measure the scale bar directly on the micrograph.
-4. **Crop out scale bars or data banners** using **Crop bottom** (e.g., `50 px` on the demo image, or the height of an SEM/TEM data bar).
+4. **Crop out scale bars or data banners** using **Crop bottom** (e.g., `100 px` on `OM_emulsion_droplets.bmp`, or the height of an SEM/TEM data bar).
 5. **Tune Preprocessing & Detection** while inspecting the green circles on the left canvas. Toggle **Show preprocessed image (grayscale)** in the **Preproc.** tab if you need to see exactly what the detector receives.
 6. **Refine manually (optional)**: switch to **Delete Particle (click)** or **Add Sphere (click+drag)** for edge cases.
 7. **Scale up to a full sample**: once satisfied on 1–2 representative micrographs, open the **3. Batch Processing** tab, select the sample folder, and aggregate hundreds/thousands of spheres for statistically robust $D_{10}/D_{50}/D_{90}$ metrics.

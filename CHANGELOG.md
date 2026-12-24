@@ -4,6 +4,13 @@ All notable changes to **PySphero** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-24
+
+### Added
+- **Official PySphero application icon & logo** (`pysphero/assets/pysphero.ico` multi-size `16`–`256 px` and `pysphero/assets/pysphero_logo.png`), wired into Qt window/application icon and Windows taskbar (`SetCurrentProcessExplicitAppUserModelID`).
+- **README visual showcase**: centered logo header and real desktop UI screenshot (`docs/images/pysphero_screenshot.jpg`) showing automated detection of 1,886 emulsion droplets.
+- **Anonymized real microscopy example images** in `examples/` (`OM_emulsion_droplets.bmp` and `SEM_capsules.png`), replacing the synthetic demo generator.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

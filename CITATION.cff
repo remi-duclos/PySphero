@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use PySphero in your research or publications, please cite it using the metadata below."
 title: "PySphero: Automated Size Distribution Analysis of Spherical Particles"
-version: "0.2.0"
+version: "0.2.1"
 date-released: "2026-12-24"
 license: "MIT"
 repository-code: "https://github.com/remi-duclos/PySphero"

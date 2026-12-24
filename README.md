@@ -1,13 +1,26 @@
-# PySphero
+<p align="center">
+  <img src="pysphero/assets/pysphero_logo.png" alt="PySphero Logo" width="128" />
+</p>
 
-[![Version](https://img.shields.io/badge/version-0.2.0-blue.svg)](CHANGELOG.md)
-[![Python](https://img.shields.io/badge/python-3.10%2B-3776ab.svg)](pyproject.toml)
-[![GUI](https://img.shields.io/badge/GUI-PySide6%20(Qt6)-41cd52.svg)](requirements.txt)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+<h1 align="center">PySphero</h1>
+
+<p align="center">
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.2.1-blue.svg" alt="Version" /></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.10%2B-3776ab.svg" alt="Python" /></a>
+  <a href="requirements.txt"><img src="https://img.shields.io/badge/GUI-PySide6%20(Qt6)-41cd52.svg" alt="GUI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT" /></a>
+</p>
 
 **PySphero** is a fast, open-source desktop application for **automated size distribution analysis of spherical particles** across **optical microscopy (OM)**, **electron microscopy (SEM / TEM)**, and calibrated macroscopy images.
 
 Built with Python, OpenCV, scikit-image, Astropy, KDEpy, and PySide6, PySphero combines sub-pixel sphere detection, rigorous number- and volume-weighted metrology, interactive visual QA, and multi-image batch processing in a lightweight native desktop interface.
+
+<p align="center">
+  <img src="docs/images/pysphero_screenshot.jpg" alt="PySphero Visual Analysis Screenshot" width="100%" />
+</p>
+<p align="center">
+  <em>Automated detection of 1,886 emulsion droplets in optical microscopy with sub-pixel Hough ALT, border exclusion, and positive-support KDE.</em>
+</p>
 
 ---
 
@@ -80,13 +93,13 @@ pip install -r requirements.txt
 python run.py
 ```
 
-### Try the included synthetic demo images
+### Try the included real microscopy examples
 
-```bash
-python examples/generate_demo_images.py
-```
+Two anonymized real micrographs are included in `examples/` so you can test PySphero immediately:
+- `examples/OM_emulsion_droplets.bmp` — Optical microscopy of emulsion droplets
+- `examples/SEM_capsules.png` — Scanning electron microscopy (SEM) of spherical capsules
 
-Open `examples/demo_OM_01.png` (or run **3. Batch Processing** on the `examples/` folder) — see [docs/TUTORIAL.md](docs/TUTORIAL.md) for a 5-minute walkthrough.
+Open either image (or run **3. Batch Processing** on the `examples/` folder) — see [docs/TUTORIAL.md](docs/TUTORIAL.md) for a 5-minute walkthrough.
 
 ---
 
@@ -104,10 +117,12 @@ PySphero/
 ├── CHANGELOG.md                    # Release notes
 ├── CONTRIBUTING.md                 # Contribution guidelines
 ├── docs/
+│   ├── images/                     # README screenshots
 │   ├── TUTORIAL.md                 # Full workflow guide & parameter reference
 │   ├── METROLOGY.md                # Mathematical definitions & KDE reference
 │   └── EXPORT_FORMAT.md            # Export file schemas & pandas examples
 ├── pysphero/
+│   ├── assets/                     # Application logo PNG & multi-size Windows ICO
 │   ├── models.py                   # JSON-serializable dataclasses
 │   ├── image_io.py                 # RGB loading (Unicode-safe), TIFF/EXIF scale, ROI crop
 │   ├── detection.py                # Preprocessing, Hough ALT, Watershed, NMS, border filter
@@ -120,7 +135,8 @@ PySphero/
 │       ├── canvas.py               # Interactive Matplotlib canvases
 │       └── batch_worker.py         # Background QThread workers
 └── examples/
-    └── generate_demo_images.py     # Synthetic microscopy test image generator
+    ├── OM_emulsion_droplets.bmp    # Sample optical micrograph (emulsion droplets)
+    └── SEM_capsules.png            # Sample SEM micrograph (spherical capsules)
 ```
 
 ---
