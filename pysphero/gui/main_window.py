@@ -43,7 +43,12 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__, get_asset_path
-from ..detection import analyze_image_array, is_touching_border
+from ..detection import (
+    _extract_channel,
+    analyze_image_array,
+    compute_detection_quality,
+    is_touching_border,
+)
 from ..export import export_batch_result, export_single_result
 from ..image_io import extract_scale_from_metadata, list_images_in_folder, load_image_rgb
 from ..metrology import compute_metrics
@@ -54,6 +59,7 @@ from ..models import (
     ImageAnalysisResult,
     ScalePreset,
     SizeMetrics,
+    get_unit_spec,
 )
 from ..plotting import draw_annotated_image, draw_distribution, update_overlay_style
 from ..presets import load_presets, save_presets
@@ -162,6 +168,41 @@ def _fmt_prev(
     return f"{c_str} (prev. {prev:.{decimals}f})"
 
 
+def _fmt_len(
+    val_um: float | None,
+    unit: str,
+    decimals: int | None = None,
+    with_suffix: bool = False,
+) -> str:
+    if val_um is None or not math.isfinite(val_um):
+        return "—"
+    u = get_unit_spec(unit)
+    dec = int(u["decimals"]) if decimals is None else decimals
+    val_u = val_um * float(u["from_um"])
+    suffix = f" {u['symbol']}" if with_suffix else ""
+    return f"{val_u:.{dec}f}{suffix}"
+
+
+class _NumericTableWidgetItem(QTableWidgetItem):
+    """QTableWidgetItem that sorts numerically rather than lexicographically."""
+
+    def __init__(self, text: str, sort_value: float | None) -> None:
+        super().__init__(text)
+        self._sort_value = sort_value
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        if isinstance(other, _NumericTableWidgetItem):
+            a, b = self._sort_value, other._sort_value
+            if a is None and b is None:
+                return False
+            if a is None:
+                return False  # keep empty/missing values at the end
+            if b is None:
+                return True
+            return a < b
+        return super().__lt__(other)
+
+
 class MainWindow(QMainWindow):
     """Desktop application for automated spherical particle size analysis in microscopy."""
 
@@ -183,6 +224,10 @@ class MainWindow(QMainWindow):
         self._circle_color: str = "#39ff14"
         self._circle_border_color: str = "#ff9800"
         self._circle_manual_color: str = "#00e5ff"
+        # Distribution plot curve colors
+        self._plot_number_color: str = "#1f77b4"
+        self._plot_volume_color: str = "#e65100"
+        self._active_unit: str = "um"
 
         # Single-image state (cached in memory)
         self._image_path: Path | None = None
@@ -344,8 +389,19 @@ class MainWindow(QMainWindow):
         w = QWidget()
         vbox = QVBoxLayout(w)
 
-        grp_scale = QGroupBox("Spatial Calibration (nm / pixel)")
+        grp_scale = QGroupBox("Spatial Calibration")
         form = QFormLayout(grp_scale)
+
+        self.cmb_unit = QComboBox()
+        self.cmb_unit.addItem("Nanometers (nm)", "nm")
+        self.cmb_unit.addItem("Micrometers (µm)", "um")
+        self.cmb_unit.addItem("Millimeters (mm)", "mm")
+        self.cmb_unit.setCurrentIndex(1)  # default: µm
+        self.cmb_unit.setToolTip(
+            "Length unit used for spatial scale, 2-click calibration, plots, and metric tables."
+        )
+        self.cmb_unit.currentIndexChanged.connect(self._on_unit_changed)
+        form.addRow("Scale unit:", self.cmb_unit)
 
         self.cmb_presets = QComboBox()
         self._refresh_presets_combo()
@@ -362,11 +418,7 @@ class MainWindow(QMainWindow):
         form.addRow(preset_btns)
 
         self.spn_scale = QDoubleSpinBox()
-        self.spn_scale.setRange(0.001, 100000.0)
-        self.spn_scale.setDecimals(3)
-        self.spn_scale.setSingleStep(1.0)
-        self.spn_scale.setValue(694.17)
-        self.spn_scale.setSuffix(" nm/px")
+        self._configure_scale_spin_for_unit("um", scale_nm_per_px=694.17)
         self.spn_scale.valueChanged.connect(self._schedule_recompute)
         form.addRow("Active scale:", self.spn_scale)
 
@@ -588,7 +640,8 @@ class MainWindow(QMainWindow):
 
         self.cmb_detector = QComboBox()
         self.cmb_detector.addItem("Circular Hough ALT (sub-pixel)", "hough")
-        self.cmb_detector.addItem("Watershed (Otsu/Adaptive + Circularity)", "watershed")
+        self.cmb_detector.addItem("EDCircles (a-contrario NFA — SEM/OM)", "edcircles")
+        self.cmb_detector.addItem("Watershed v2 (Otsu/Sauvola + H-maxima + Taubin)", "watershed")
         self.cmb_detector.currentIndexChanged.connect(self._on_detector_changed)
         form_e.addRow("Algorithm:", self.cmb_detector)
 
@@ -599,7 +652,7 @@ class MainWindow(QMainWindow):
         form_e.addRow("Max radius:", self.spn_max_r)
         vbox.addWidget(grp_engine)
 
-        # Engine-specific stack: Hough vs Watershed
+        # Engine-specific stack: Hough ALT / EDCircles / Watershed v2
         self.detector_stack = QStackedWidget()
 
         # Page 0: Hough ALT
@@ -646,12 +699,58 @@ class MainWindow(QMainWindow):
 
         self.detector_stack.addWidget(grp_hough)
 
-        # Page 1: Watershed
-        grp_ws = QGroupBox("Watershed Parameters")
+        # Page 1: EDCircles (OpenCV ximgproc EdgeDrawing + NFA)
+        grp_ed = QGroupBox("EDCircles (NFA) Parameters")
+        fed = QFormLayout(grp_ed)
+
+        self.chk_ed_pf = QCheckBox("Parameter-Free mode (auto gradient thresholds)")
+        self.chk_ed_pf.setChecked(False)
+        self.chk_ed_pf.setToolTip(
+            "Automatically estimates EdgeDrawing gradient & anchor thresholds (may be stricter on noisy SEM images)."
+        )
+        self.chk_ed_pf.stateChanged.connect(self._on_ed_pf_toggled)
+        fed.addRow(self.chk_ed_pf)
+
+        self.spn_ed_grad = self._make_int_spin(1, 200, 20)
+        self.spn_ed_grad.setToolTip(
+            "EdgeDrawing gradient magnitude threshold (lower = more sensitive to faint edges)."
+        )
+        fed.addRow("Gradient threshold:", self.spn_ed_grad)
+
+        self.spn_ed_anchor = self._make_int_spin(0, 100, 4)
+        self.spn_ed_anchor.setToolTip(
+            "EdgeDrawing anchor peak threshold (controls edge chain starting points)."
+        )
+        fed.addRow("Anchor threshold:", self.spn_ed_anchor)
+
+        self.chk_ed_nfa = QCheckBox("Helmholtz NFA validation (reject false alarms)")
+        self.chk_ed_nfa.setChecked(True)
+        self.chk_ed_nfa.setToolTip(
+            "Statistically validates each candidate arc against background noise using the Helmholtz principle."
+        )
+        self.chk_ed_nfa.stateChanged.connect(self._schedule_recompute)
+        fed.addRow(self.chk_ed_nfa)
+
+        self.spn_ed_aspect = QDoubleSpinBox()
+        self.spn_ed_aspect.setRange(0.30, 1.00)
+        self.spn_ed_aspect.setDecimals(2)
+        self.spn_ed_aspect.setSingleStep(0.02)
+        self.spn_ed_aspect.setValue(0.78)
+        self.spn_ed_aspect.setToolTip(
+            "Minimum minor/major axis ratio (b/a) to accept near-circular ellipses as spheres."
+        )
+        self.spn_ed_aspect.valueChanged.connect(self._schedule_recompute)
+        fed.addRow("Min aspect ratio (b/a):", self.spn_ed_aspect)
+
+        self.detector_stack.addWidget(grp_ed)
+
+        # Page 2: Watershed v2
+        grp_ws = QGroupBox("Watershed v2 Parameters")
         fw = QFormLayout(grp_ws)
 
         self.cmb_ws_thresh = QComboBox()
         self.cmb_ws_thresh.addItem("Automatic Otsu", "otsu")
+        self.cmb_ws_thresh.addItem("Sauvola local (handles shading)", "sauvola")
         self.cmb_ws_thresh.addItem("Adaptive Gaussian", "adaptive")
         self.cmb_ws_thresh.addItem("Manual threshold", "manual")
         self.cmb_ws_thresh.currentIndexChanged.connect(self._schedule_recompute)
@@ -661,6 +760,23 @@ class MainWindow(QMainWindow):
         self.chk_ws_dark.setChecked(True)
         self.chk_ws_dark.stateChanged.connect(self._schedule_recompute)
         fw.addRow(self.chk_ws_dark)
+
+        self.spn_ws_sauvola_win = self._make_int_spin(3, 251, 51, " px", step=2)
+        self.spn_ws_sauvola_win.setToolTip(
+            "Local window size for Sauvola thresholding (set ~2x-3x typical sphere diameter)."
+        )
+        fw.addRow("Sauvola window:", self.spn_ws_sauvola_win)
+
+        self.spn_ws_sauvola_k = QDoubleSpinBox()
+        self.spn_ws_sauvola_k.setRange(0.01, 1.00)
+        self.spn_ws_sauvola_k.setDecimals(2)
+        self.spn_ws_sauvola_k.setSingleStep(0.02)
+        self.spn_ws_sauvola_k.setValue(0.15)
+        self.spn_ws_sauvola_k.setToolTip(
+            "Sauvola sensitivity parameter k (typical: 0.10-0.25)."
+        )
+        self.spn_ws_sauvola_k.valueChanged.connect(self._schedule_recompute)
+        fw.addRow("Sauvola k:", self.spn_ws_sauvola_k)
 
         self.spn_ws_manual = self._make_int_spin(0, 255, 128)
         fw.addRow("Manual threshold (0-255):", self.spn_ws_manual)
@@ -674,7 +790,27 @@ class MainWindow(QMainWindow):
         self.spn_ws_c.valueChanged.connect(self._schedule_recompute)
         fw.addRow("Adaptive offset C:", self.spn_ws_c)
 
+        self.chk_ws_hmax = QCheckBox("H-maxima prominence seeds (anti-oversegmentation)")
+        self.chk_ws_hmax.setChecked(True)
+        self.chk_ws_hmax.setToolTip(
+            "Uses smoothed EDT + H-maxima prominence instead of fixed pixel peak distance."
+        )
+        self.chk_ws_hmax.stateChanged.connect(self._schedule_recompute)
+        fw.addRow(self.chk_ws_hmax)
+
+        self.spn_ws_hrel = QDoubleSpinBox()
+        self.spn_ws_hrel.setRange(0.05, 1.50)
+        self.spn_ws_hrel.setDecimals(2)
+        self.spn_ws_hrel.setSingleStep(0.05)
+        self.spn_ws_hrel.setValue(0.25)
+        self.spn_ws_hrel.setToolTip(
+            "Relative H-maxima height h = max(1.5, min_radius * h_rel). Higher = fewer splits."
+        )
+        self.spn_ws_hrel.valueChanged.connect(self._schedule_recompute)
+        fw.addRow("H-maxima prominence:", self.spn_ws_hrel)
+
         self.spn_ws_mindist = self._make_int_spin(1, 200, 10, " px")
+        self.spn_ws_mindist.setToolTip("Used when H-maxima is unchecked.")
         fw.addRow("Min peak distance:", self.spn_ws_mindist)
 
         self.spn_ws_open = self._make_int_spin(0, 15, 1, " px")
@@ -698,12 +834,38 @@ class MainWindow(QMainWindow):
         self.spn_ws_ecc.valueChanged.connect(self._schedule_recompute)
         fw.addRow("Max eccentricity:", self.spn_ws_ecc)
 
+        self.chk_ws_taubin = QCheckBox("Taubin algebraic arc fit (occluded spheres)")
+        self.chk_ws_taubin.setChecked(True)
+        self.chk_ws_taubin.setToolTip(
+            "Fits an exact circle on each particle's un-occluded outer boundary arc to avoid underestimation on touching spheres."
+        )
+        self.chk_ws_taubin.stateChanged.connect(self._schedule_recompute)
+        fw.addRow(self.chk_ws_taubin)
+
         self.detector_stack.addWidget(grp_ws)
         vbox.addWidget(self.detector_stack)
 
-        # Shared post-filtering
-        grp_post = QGroupBox("Post-Filtering & Artifact Rejection")
+        # Shared post-filtering & sub-pixel refinement
+        grp_post = QGroupBox("Post-Filtering & Sub-Pixel Refinement")
         fp = QFormLayout(grp_post)
+
+        self.chk_radial_ref = QCheckBox("Sub-pixel radial edge refinement")
+        self.chk_radial_ref.setChecked(False)
+        self.chk_radial_ref.setToolTip(
+            "Snaps each detected radius to the sub-pixel outward radial gradient peak (recommended for brightfield OM droplets with dark halo/Becke rings)."
+        )
+        self.chk_radial_ref.stateChanged.connect(self._schedule_recompute)
+        fp.addRow(self.chk_radial_ref)
+
+        self.spn_radial_search = QDoubleSpinBox()
+        self.spn_radial_search.setRange(0.5, 8.0)
+        self.spn_radial_search.setDecimals(1)
+        self.spn_radial_search.setSingleStep(0.5)
+        self.spn_radial_search.setValue(2.5)
+        self.spn_radial_search.setSuffix(" px")
+        self.spn_radial_search.setToolTip("Radial search half-window (±px) around initial radius.")
+        self.spn_radial_search.valueChanged.connect(self._schedule_recompute)
+        fp.addRow("Refinement window (±):", self.spn_radial_search)
 
         self.chk_exclude_border = QCheckBox("Exclude spheres touching image borders")
         self.chk_exclude_border.setChecked(True)
@@ -775,6 +937,14 @@ class MainWindow(QMainWindow):
         self.cmb_kde_bound.currentIndexChanged.connect(self._redraw_distribution_only)
         fm.addRow("KDE boundary (d > 0):", self.cmb_kde_bound)
 
+        self.chk_miles_lantuejoul = QCheckBox("ISO 13322-1 Miles-Lantuéjoul border correction")
+        self.chk_miles_lantuejoul.setChecked(False)
+        self.chk_miles_lantuejoul.setToolTip(
+            "Weights each valid sphere by W·H / ((W - d)(H - d)) to correct border-exclusion sampling bias against large spheres (active when border exclusion is enabled)."
+        )
+        self.chk_miles_lantuejoul.stateChanged.connect(self._redraw_distribution_only)
+        fm.addRow(self.chk_miles_lantuejoul)
+
         self.spn_min_sample = QSpinBox()
         self.spn_min_sample.setRange(10, 5000)
         self.spn_min_sample.setValue(200)
@@ -786,6 +956,59 @@ class MainWindow(QMainWindow):
         fm.addRow("Min sample warning N:", self.spn_min_sample)
 
         vbox.addWidget(grp_met)
+
+        # Distribution plot visual styling (font size, curve colors, legend & metrics box placement)
+        grp_pstyle = QGroupBox("Distribution Plot Style")
+        fps = QFormLayout(grp_pstyle)
+
+        self.spn_plot_font = QDoubleSpinBox()
+        self.spn_plot_font.setRange(6.0, 20.0)
+        self.spn_plot_font.setDecimals(1)
+        self.spn_plot_font.setSingleStep(0.5)
+        self.spn_plot_font.setValue(10.0)
+        self.spn_plot_font.setSuffix(" pt")
+        self.spn_plot_font.setToolTip(
+            "Base font size for distribution axes, ticks, legend, and metrics box."
+        )
+        self.spn_plot_font.valueChanged.connect(self._redraw_distribution_only)
+        fps.addRow("Text size:", self.spn_plot_font)
+
+        color_row = QHBoxLayout()
+        self.btn_color_num = QPushButton("Number")
+        self.btn_color_num.setToolTip("Histogram and KDE color for the Number distribution.")
+        self.btn_color_num.clicked.connect(lambda: self._pick_plot_color("number"))
+        self.btn_color_vol = QPushButton("Volume")
+        self.btn_color_vol.setToolTip("Histogram and KDE color for the Volume (d³) distribution.")
+        self.btn_color_vol.clicked.connect(lambda: self._pick_plot_color("volume"))
+        self._refresh_plot_color_buttons()
+        color_row.addWidget(self.btn_color_num)
+        color_row.addWidget(self.btn_color_vol)
+        fps.addRow("Curve colors:", color_row)
+
+        self.cmb_legend_loc = QComboBox()
+        self.cmb_legend_loc.addItem("Lower right", "lower right")
+        self.cmb_legend_loc.addItem("Upper right", "upper right")
+        self.cmb_legend_loc.addItem("Upper left", "upper left")
+        self.cmb_legend_loc.addItem("Lower left", "lower left")
+        self.cmb_legend_loc.addItem("Best (auto)", "best")
+        self.cmb_legend_loc.addItem("Hidden", "none")
+        self.cmb_legend_loc.currentIndexChanged.connect(self._redraw_distribution_only)
+        fps.addRow("Legend position:", self.cmb_legend_loc)
+
+        self.cmb_metrics_loc = QComboBox()
+        self.cmb_metrics_loc.addItem("Upper right", "upper right")
+        self.cmb_metrics_loc.addItem("Upper left", "upper left")
+        self.cmb_metrics_loc.addItem("Lower right", "lower right")
+        self.cmb_metrics_loc.addItem("Lower left", "lower left")
+        self.cmb_metrics_loc.addItem("Hidden", "none")
+        self.cmb_metrics_loc.currentIndexChanged.connect(self._redraw_distribution_only)
+        fps.addRow("Metrics box:", self.cmb_metrics_loc)
+
+        btn_reset_pstyle = QPushButton("Reset Plot Style")
+        btn_reset_pstyle.clicked.connect(self._reset_plot_style)
+        fps.addRow(btn_reset_pstyle)
+
+        vbox.addWidget(grp_pstyle)
         vbox.addStretch(1)
         return w
 
@@ -881,6 +1104,12 @@ class MainWindow(QMainWindow):
         self.spn_circle_lw.valueChanged.connect(self._schedule_style_update)
         style_bar.addWidget(self.spn_circle_lw)
 
+        self.chk_show_circles = QCheckBox("Circles")
+        self.chk_show_circles.setChecked(True)
+        self.chk_show_circles.setToolTip("Show or hide detected sphere circle outlines.")
+        self.chk_show_circles.stateChanged.connect(self._apply_circle_style_fast)
+        style_bar.addWidget(self.chk_show_circles)
+
         self.chk_show_centers = QCheckBox("Centers (+)")
         self.chk_show_centers.setChecked(True)
         self.chk_show_centers.setToolTip("Show or hide center crosshairs on each sphere.")
@@ -900,17 +1129,60 @@ class MainWindow(QMainWindow):
         self.lbl_warning.setVisible(False)
         vbox.addWidget(self.lbl_warning)
 
-        # Splitter: Annotated Image | Size Distribution
+        # Centered filename header above both plots
+        self.lbl_visual_filename = QLabel("No image loaded")
+        self.lbl_visual_filename.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_visual_filename.setStyleSheet(
+            "font-weight: bold; font-size: 13px; color: #1f2d3d; padding: 2px 6px;"
+        )
+        vbox.addWidget(self.lbl_visual_filename)
+
+        # Splitter: Annotated Image + QC Table | Size Distribution (top-aligned)
         vis_splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        left_vis = QWidget(self)
+        left_vis_layout = QVBoxLayout(left_vis)
+        left_vis_layout.setContentsMargins(0, 0, 0, 0)
+        left_vis_layout.setSpacing(4)
+
         self.image_canvas = InteractiveImageCanvas(self)
         self.image_canvas.calibration_point_added.connect(self._on_calib_points_changed)
         self.image_canvas.calibration_completed.connect(self._on_calibration_completed)
         self.image_canvas.delete_particle_requested.connect(self._on_delete_particle)
         self.image_canvas.add_particle_requested.connect(self._on_add_particle)
+        left_vis_layout.addWidget(self.image_canvas, stretch=1)
 
-        self.dist_canvas = PlotCanvas(self)
+        # Compact Detection & Quality Control table directly below the image
+        self.tbl_visual_qc = QTableWidget(2, 5, self)
+        qc_headers = [
+            ("Valid Spheres (N)", "Spheres included in size distribution statistics."),
+            ("Border Excluded", "Spheres clipped by the ROI border and excluded from statistics."),
+            ("Alignment (A)", "Mean radial gradient alignment along circle perimeters (0 to 1; higher = better edge fit)."),
+            ("Coverage (C)", "Mean fraction of circle perimeter supported by real edges above noise (0 to 1)."),
+            ("Quality Score (Q)", "Composite quality score combining count, A, C, and SNR while penalizing false positives."),
+        ]
+        for col_i, (label, tip) in enumerate(qc_headers):
+            h_item = QTableWidgetItem(label)
+            h_item.setToolTip(tip)
+            self.tbl_visual_qc.setHorizontalHeaderItem(col_i, h_item)
+        self.tbl_visual_qc.setVerticalHeaderLabels(["Current", "Previous"])
+        self.tbl_visual_qc.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.tbl_visual_qc.horizontalHeader().setFixedHeight(26)
+        self.tbl_visual_qc.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.tbl_visual_qc.verticalHeader().setDefaultSectionSize(26)
+        self.tbl_visual_qc.verticalHeader().setFixedWidth(68)
+        self.tbl_visual_qc.setFixedHeight(84)
+        self.tbl_visual_qc.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.tbl_visual_qc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.tbl_visual_qc.setAlternatingRowColors(True)
+        self.tbl_visual_qc.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_visual_qc.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self._set_visual_qc_rows(["—"] * 5, ["—"] * 5)
+        left_vis_layout.addWidget(self.tbl_visual_qc, stretch=0)
 
-        vis_splitter.addWidget(self.image_canvas)
+        self.dist_canvas = PlotCanvas(self, top_margin=0.98)
+
+        vis_splitter.addWidget(left_vis)
         vis_splitter.addWidget(self.dist_canvas)
         vis_splitter.setSizes([560, 500])
         vbox.addWidget(vis_splitter, stretch=1)
@@ -1072,9 +1344,58 @@ class MainWindow(QMainWindow):
     # Parameter Serialization <-> Widgets
     # ------------------------------------------------------------------
 
+    def _current_scale_nm_per_px(self) -> float:
+        u = get_unit_spec(self._active_unit)
+        return float(self.spn_scale.value()) * float(u["nm_per_unit"])
+
+    def _configure_scale_spin_for_unit(
+        self, unit: str, scale_nm_per_px: float | None = None
+    ) -> None:
+        u = get_unit_spec(unit)
+        nm_val = (
+            float(scale_nm_per_px)
+            if scale_nm_per_px is not None
+            else self._current_scale_nm_per_px()
+        )
+        self.spn_scale.blockSignals(True)
+        self.spn_scale.setDecimals(int(u["scale_decimals"]))
+        self.spn_scale.setRange(10.0 ** (-int(u["scale_decimals"])), float(u["scale_max"]))
+        self.spn_scale.setSingleStep(float(u["scale_step"]))
+        self.spn_scale.setSuffix(f" {u['symbol']}/px")
+        self.spn_scale.setValue(nm_val / float(u["nm_per_unit"]))
+        self.spn_scale.blockSignals(False)
+
+    def _on_unit_changed(self) -> None:
+        new_unit = str(self.cmb_unit.currentData() or "um")
+        if new_unit == self._active_unit:
+            return
+        nm_val = self._current_scale_nm_per_px()
+        self._active_unit = new_unit
+        self._configure_scale_spin_for_unit(new_unit, scale_nm_per_px=nm_val)
+        self._refresh_presets_combo()
+        self._refresh_metadata_scale_label()
+        if not self._suppress_signals and self._current_result is not None:
+            self._redraw_distribution_only()
+
+    def _refresh_metadata_scale_label(self) -> None:
+        if self._metadata_scale is not None:
+            u = get_unit_spec(self._active_unit)
+            val_u = self._metadata_scale / float(u["nm_per_unit"])
+            dec = int(u["scale_decimals"])
+            self.lbl_meta_scale.setText(
+                f"Detected: {val_u:.{dec}f} {u['symbol']}/px ({self._metadata_info})"
+            )
+            self.lbl_meta_scale.setStyleSheet("color: #1b5e20; font-size: 11px; font-weight: bold;")
+            self.btn_apply_meta.setEnabled(True)
+        elif self._image_path is not None:
+            self.lbl_meta_scale.setText("Metadata: no TIFF/EXIF scale found")
+            self.lbl_meta_scale.setStyleSheet("color: #546e7a; font-size: 11px;")
+            self.btn_apply_meta.setEnabled(False)
+
     def collect_params(self) -> DetectionParams:
         return DetectionParams(
-            scale_nm_per_px=float(self.spn_scale.value()),
+            scale_nm_per_px=self._current_scale_nm_per_px(),
+            display_unit=self._active_unit,
             crop_top=int(self.spn_crop_top.value()),
             crop_bottom=int(self.spn_crop_bottom.value()),
             crop_left=int(self.spn_crop_left.value()),
@@ -1104,15 +1425,27 @@ class MainWindow(QMainWindow):
             hough_param2=float(self.spn_param2.value()),
             min_radius_px=int(self.spn_min_r.value()),
             max_radius_px=int(self.spn_max_r.value()),
+            ed_pf_mode=bool(self.chk_ed_pf.isChecked()),
+            ed_gradient_threshold=int(self.spn_ed_grad.value()),
+            ed_anchor_threshold=int(self.spn_ed_anchor.value()),
+            ed_nfa_validation=bool(self.chk_ed_nfa.isChecked()),
+            ed_min_aspect_ratio=float(self.spn_ed_aspect.value()),
             ws_threshold_method=str(self.cmb_ws_thresh.currentData()),
             ws_manual_threshold=int(self.spn_ws_manual.value()),
+            ws_sauvola_window=int(self.spn_ws_sauvola_win.value()),
+            ws_sauvola_k=float(self.spn_ws_sauvola_k.value()),
             ws_adaptive_block_size=int(self.spn_ws_block.value()),
             ws_adaptive_c=float(self.spn_ws_c.value()),
             ws_dark_objects=bool(self.chk_ws_dark.isChecked()),
+            ws_use_h_maxima=bool(self.chk_ws_hmax.isChecked()),
+            ws_h_rel=float(self.spn_ws_hrel.value()),
             ws_min_distance=int(self.spn_ws_mindist.value()),
             ws_min_circularity=float(self.spn_ws_circ.value()),
             ws_max_eccentricity=float(self.spn_ws_ecc.value()),
             ws_morph_open_radius=int(self.spn_ws_open.value()),
+            ws_use_taubin_fit=bool(self.chk_ws_taubin.isChecked()),
+            use_radial_refinement=bool(self.chk_radial_ref.isChecked()),
+            radial_search_px=float(self.spn_radial_search.value()),
             exclude_border=bool(self.chk_exclude_border.isChecked()),
             border_margin_px=int(self.spn_border_margin.value()),
             min_contrast=float(self.spn_min_contrast.value()),
@@ -1121,19 +1454,30 @@ class MainWindow(QMainWindow):
             hist_bins=str(self.cmb_bins.currentData()),
             kde_bandwidth=str(self.cmb_bw.currentData()),
             kde_boundary=str(self.cmb_kde_bound.currentData()),
+            use_miles_lantuejoul=bool(self.chk_miles_lantuejoul.isChecked()),
             min_sample_warning=int(self.spn_min_sample.value()),
+            plot_font_size=float(self.spn_plot_font.value()),
+            plot_number_color=self._plot_number_color,
+            plot_volume_color=self._plot_volume_color,
+            plot_legend_loc=str(self.cmb_legend_loc.currentData()),
+            plot_metrics_loc=str(self.cmb_metrics_loc.currentData()),
             circle_color=self._circle_color,
             circle_border_color=self._circle_border_color,
             circle_manual_color=self._circle_manual_color,
             circle_alpha=float(self.spn_circle_alpha.value()),
             circle_linewidth=float(self.spn_circle_lw.value()),
+            show_circles=bool(self.chk_show_circles.isChecked()),
             show_centers=bool(self.chk_show_centers.isChecked()),
         )
 
     def apply_params(self, p: DetectionParams) -> None:
         self._suppress_signals = True
         try:
-            self.spn_scale.setValue(p.scale_nm_per_px)
+            self._active_unit = p.display_unit if p.display_unit in {"nm", "um", "mm"} else "um"
+            self._set_combo_data(self.cmb_unit, self._active_unit)
+            self._configure_scale_spin_for_unit(self._active_unit, scale_nm_per_px=p.scale_nm_per_px)
+            self._refresh_presets_combo()
+            self._refresh_metadata_scale_label()
             self.spn_crop_top.setValue(p.crop_top)
             self.spn_crop_bottom.setValue(p.crop_bottom)
             self.spn_crop_left.setValue(p.crop_left)
@@ -1157,22 +1501,37 @@ class MainWindow(QMainWindow):
             self.spn_unsharp_r.setValue(p.unsharp_radius)
             self.spn_unsharp_amt.setValue(p.unsharp_amount)
             self._set_combo_data(self.cmb_detector, p.detector)
-            self.detector_stack.setCurrentIndex(1 if p.detector == "watershed" else 0)
+            det_idx = {"hough": 0, "edcircles": 1, "watershed": 2}.get(p.detector, 0)
+            self.detector_stack.setCurrentIndex(det_idx)
             self.spn_dp.setValue(p.hough_dp)
             self.spn_min_dist.setValue(p.hough_min_dist)
             self.spn_param1.setValue(p.hough_param1)
             self.spn_param2.setValue(p.hough_param2)
             self.spn_min_r.setValue(p.min_radius_px)
             self.spn_max_r.setValue(p.max_radius_px)
+            self.chk_ed_pf.setChecked(p.ed_pf_mode)
+            self.spn_ed_grad.setValue(p.ed_gradient_threshold)
+            self.spn_ed_anchor.setValue(p.ed_anchor_threshold)
+            self.spn_ed_grad.setEnabled(not p.ed_pf_mode)
+            self.spn_ed_anchor.setEnabled(not p.ed_pf_mode)
+            self.chk_ed_nfa.setChecked(p.ed_nfa_validation)
+            self.spn_ed_aspect.setValue(p.ed_min_aspect_ratio)
             self._set_combo_data(self.cmb_ws_thresh, p.ws_threshold_method)
             self.spn_ws_manual.setValue(p.ws_manual_threshold)
+            self.spn_ws_sauvola_win.setValue(p.ws_sauvola_window)
+            self.spn_ws_sauvola_k.setValue(p.ws_sauvola_k)
             self.spn_ws_block.setValue(p.ws_adaptive_block_size)
             self.spn_ws_c.setValue(p.ws_adaptive_c)
             self.chk_ws_dark.setChecked(p.ws_dark_objects)
+            self.chk_ws_hmax.setChecked(p.ws_use_h_maxima)
+            self.spn_ws_hrel.setValue(p.ws_h_rel)
             self.spn_ws_mindist.setValue(p.ws_min_distance)
             self.spn_ws_circ.setValue(p.ws_min_circularity)
             self.spn_ws_ecc.setValue(p.ws_max_eccentricity)
             self.spn_ws_open.setValue(p.ws_morph_open_radius)
+            self.chk_ws_taubin.setChecked(p.ws_use_taubin_fit)
+            self.chk_radial_ref.setChecked(p.use_radial_refinement)
+            self.spn_radial_search.setValue(p.radial_search_px)
             self.chk_exclude_border.setChecked(p.exclude_border)
             self.spn_border_margin.setValue(p.border_margin_px)
             self.spn_min_contrast.setValue(p.min_contrast)
@@ -1181,7 +1540,14 @@ class MainWindow(QMainWindow):
             self._set_combo_data(self.cmb_bins, p.hist_bins)
             self._set_combo_data(self.cmb_bw, p.kde_bandwidth)
             self._set_combo_data(self.cmb_kde_bound, p.kde_boundary)
+            self.chk_miles_lantuejoul.setChecked(p.use_miles_lantuejoul)
             self.spn_min_sample.setValue(p.min_sample_warning)
+            self.spn_plot_font.setValue(float(p.plot_font_size))
+            self._plot_number_color = str(p.plot_number_color)
+            self._plot_volume_color = str(p.plot_volume_color)
+            self._refresh_plot_color_buttons()
+            self._set_combo_data(self.cmb_legend_loc, p.plot_legend_loc)
+            self._set_combo_data(self.cmb_metrics_loc, p.plot_metrics_loc)
             self._circle_color = str(p.circle_color)
             self._circle_border_color = str(p.circle_border_color)
             self._circle_manual_color = str(p.circle_manual_color)
@@ -1193,6 +1559,7 @@ class MainWindow(QMainWindow):
             self.spn_circle_alpha.blockSignals(False)
             self.sld_circle_alpha.blockSignals(False)
             self.spn_circle_lw.setValue(float(p.circle_linewidth))
+            self.chk_show_circles.setChecked(bool(p.show_circles))
             self.chk_show_centers.setChecked(bool(p.show_centers))
         finally:
             self._suppress_signals = False
@@ -1209,17 +1576,23 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _refresh_presets_combo(self) -> None:
+        u = get_unit_spec(self._active_unit)
+        sym = str(u["symbol"])
+        nm_per_u = float(u["nm_per_unit"])
+        dec = min(4, int(u["scale_decimals"]))
         self.cmb_presets.blockSignals(True)
         self.cmb_presets.clear()
         self.cmb_presets.addItem("— Custom —", None)
         for preset in self._presets:
-            self.cmb_presets.addItem(f"{preset.name} ({preset.nm_per_px:.2f} nm/px)", preset)
+            val_u = preset.nm_per_px / nm_per_u
+            self.cmb_presets.addItem(f"{preset.name} ({val_u:.{dec}f} {sym}/px)", preset)
         self.cmb_presets.blockSignals(False)
 
     def _on_preset_selected(self, index: int) -> None:
         preset = self.cmb_presets.itemData(index)
         if isinstance(preset, ScalePreset):
-            self.spn_scale.setValue(preset.nm_per_px)
+            u = get_unit_spec(self._active_unit)
+            self.spn_scale.setValue(preset.nm_per_px / float(u["nm_per_unit"]))
 
     def _save_current_as_preset(self) -> None:
         name, ok = QInputDialog.getText(
@@ -1229,14 +1602,19 @@ class MainWindow(QMainWindow):
         )
         if not ok or not name.strip():
             return
-        nm = float(self.spn_scale.value())
+        nm = self._current_scale_nm_per_px()
+        u = get_unit_spec(self._active_unit)
+        val_u = nm / float(u["nm_per_unit"])
+        dec = min(4, int(u["scale_decimals"]))
         clean_name = name.strip()
         self._presets = [p for p in self._presets if p.name != clean_name]
         self._presets.append(ScalePreset(name=clean_name, nm_per_px=nm))
         save_presets(self._presets)
         self._refresh_presets_combo()
         self.cmb_presets.setCurrentIndex(self.cmb_presets.count() - 1)
-        self.statusBar().showMessage(f"Saved preset '{clean_name}' ({nm:.2f} nm/px).")
+        self.statusBar().showMessage(
+            f"Saved preset '{clean_name}' ({val_u:.{dec}f} {u['symbol']}/px)."
+        )
 
     def _delete_selected_preset(self) -> None:
         idx = self.cmb_presets.currentIndex()
@@ -1250,9 +1628,12 @@ class MainWindow(QMainWindow):
 
     def _apply_metadata_scale(self) -> None:
         if self._metadata_scale is not None:
-            self.spn_scale.setValue(self._metadata_scale)
+            u = get_unit_spec(self._active_unit)
+            val_u = self._metadata_scale / float(u["nm_per_unit"])
+            dec = int(u["scale_decimals"])
+            self.spn_scale.setValue(val_u)
             self.statusBar().showMessage(
-                f"Applied metadata scale: {self._metadata_scale:.2f} nm/px."
+                f"Applied metadata scale: {val_u:.{dec}f} {u['symbol']}/px."
             )
 
     def _reset_roi(self) -> None:
@@ -1329,17 +1710,11 @@ class MainWindow(QMainWindow):
         meta_scale, meta_info = extract_scale_from_metadata(path)
         self._metadata_scale = meta_scale
         self._metadata_info = meta_info
-        if meta_scale is not None:
-            self.lbl_meta_scale.setText(f"Detected: {meta_scale:.2f} nm/px ({meta_info})")
-            self.lbl_meta_scale.setStyleSheet("color: #1b5e20; font-size: 11px; font-weight: bold;")
-            self.btn_apply_meta.setEnabled(True)
-        else:
-            self.lbl_meta_scale.setText("Metadata: no TIFF/EXIF scale found")
-            self.lbl_meta_scale.setStyleSheet("color: #546e7a; font-size: 11px;")
-            self.btn_apply_meta.setEnabled(False)
+        self._refresh_metadata_scale_label()
 
         h, w = img_rgb.shape[:2]
         self.lbl_current_file.setText(f"{path.name}  ({w}×{h} px)")
+        self.lbl_visual_filename.setText(path.name)
         self.btn_export.setEnabled(True)
         self.run_analysis()
 
@@ -1354,7 +1729,14 @@ class MainWindow(QMainWindow):
 
     def _on_detector_changed(self) -> None:
         det = str(self.cmb_detector.currentData())
-        self.detector_stack.setCurrentIndex(1 if det == "watershed" else 0)
+        det_idx = {"hough": 0, "edcircles": 1, "watershed": 2}.get(det, 0)
+        self.detector_stack.setCurrentIndex(det_idx)
+        self._schedule_recompute()
+
+    def _on_ed_pf_toggled(self) -> None:
+        pf = bool(self.chk_ed_pf.isChecked())
+        self.spn_ed_grad.setEnabled(not pf)
+        self.spn_ed_anchor.setEnabled(not pf)
         self._schedule_recompute()
 
     def _schedule_recompute(self) -> None:
@@ -1465,16 +1847,24 @@ class MainWindow(QMainWindow):
     def _sync_display_params(self) -> DetectionParams:
         params = self.collect_params()
         if self._current_result is not None:
+            self._current_result.params.display_unit = params.display_unit
             self._current_result.params.dist_mode = params.dist_mode
             self._current_result.params.hist_bins = params.hist_bins
             self._current_result.params.kde_bandwidth = params.kde_bandwidth
             self._current_result.params.kde_boundary = params.kde_boundary
+            self._current_result.params.use_miles_lantuejoul = params.use_miles_lantuejoul
             self._current_result.params.min_sample_warning = params.min_sample_warning
+            self._current_result.params.plot_font_size = params.plot_font_size
+            self._current_result.params.plot_number_color = params.plot_number_color
+            self._current_result.params.plot_volume_color = params.plot_volume_color
+            self._current_result.params.plot_legend_loc = params.plot_legend_loc
+            self._current_result.params.plot_metrics_loc = params.plot_metrics_loc
             self._current_result.params.circle_color = params.circle_color
             self._current_result.params.circle_border_color = params.circle_border_color
             self._current_result.params.circle_manual_color = params.circle_manual_color
             self._current_result.params.circle_alpha = params.circle_alpha
             self._current_result.params.circle_linewidth = params.circle_linewidth
+            self._current_result.params.show_circles = params.show_circles
             self._current_result.params.show_centers = params.show_centers
         return params
 
@@ -1488,6 +1878,7 @@ class MainWindow(QMainWindow):
             self._roi_rgb,
             self._current_result.particles,
             exclude_border=self._current_result.params.exclude_border,
+            title="",
             calibration_points=self.image_canvas.calib_points,
             show_preprocessed=preproc_to_show,
             circle_color=params.circle_color,
@@ -1495,30 +1886,54 @@ class MainWindow(QMainWindow):
             circle_manual_color=params.circle_manual_color,
             circle_alpha=params.circle_alpha,
             circle_linewidth=params.circle_linewidth,
+            show_circles=params.show_circles,
             show_centers=params.show_centers,
             preserve_view=preserve_view,
         )
+        # Pin image top flush with distribution plot top
+        self.image_canvas.ax.set_anchor("N")
+        roi_h, roi_w = self._roi_rgb.shape[:2]
+        self.image_canvas.set_home_bounds(roi_w, roi_h, reset_history=not preserve_view)
         self.image_canvas.refresh()
 
     def _redraw_distribution_only(self) -> None:
         if self._current_result is None:
             return
         params = self._sync_display_params()
-        self._current_result.metrics = compute_metrics(
+        roi_shape = (
+            (self._roi_rgb.shape[0], self._roi_rgb.shape[1])
+            if self._roi_rgb is not None
+            else None
+        )
+        old_m = self._current_result.metrics
+        new_m = compute_metrics(
             self._current_result.particles,
             exclude_border=self._current_result.params.exclude_border,
             min_sample_warning=params.min_sample_warning,
+            use_miles_lantuejoul=params.use_miles_lantuejoul,
+            roi_shape=roi_shape,
+            border_margin_px=self._current_result.params.border_margin_px,
         )
+        new_m.quality_alignment = old_m.quality_alignment
+        new_m.quality_coverage = old_m.quality_coverage
+        new_m.quality_score = old_m.quality_score
+        self._current_result.metrics = new_m
         draw_distribution(
             self.dist_canvas.ax,
             self._current_result.particles,
             self._current_result.metrics,
             self._current_result.params,
-            title=f"Distribution — {self._current_result.image_name}",
+            title="",
             compact_text=True,
+            roi_shape=roi_shape,
         )
+        self.dist_canvas.reset_nav_history()
         self.dist_canvas.refresh()
         self._update_summary_and_warnings()
+        self._tables_dirty = True
+        if self.main_tabs.currentIndex() == 1:
+            self._populate_metrics_and_particles()
+            self._tables_dirty = False
 
     def _redraw_visuals(self, preserve_view: bool = True) -> None:
         if self._current_result is None or self._roi_rgb is None:
@@ -1526,11 +1941,52 @@ class MainWindow(QMainWindow):
         self._redraw_image_only(preserve_view=preserve_view)
         self._redraw_distribution_only()
 
+    def _set_visual_qc_rows(self, curr_vals: list[str], prev_vals: list[str]) -> None:
+        """Populate the compact Detection & Quality Control table below the image."""
+        for row_idx, vals in enumerate((curr_vals, prev_vals)):
+            for col_idx, txt in enumerate(vals):
+                item = QTableWidgetItem(txt)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if row_idx == 0:
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                else:
+                    item.setForeground(QColor("#607d8b"))
+                self.tbl_visual_qc.setItem(row_idx, col_idx, item)
+
     def _update_summary_and_warnings(self) -> None:
         if self._current_result is None:
             return
         m = self._current_result.metrics
         prev = self._prev_metrics
+
+        manual_count = sum(
+            1
+            for p in self._current_result.particles
+            if p.source == "manual"
+            and not (self._current_result.params.exclude_border and p.excluded_border)
+        )
+        curr_n_txt = f"{m.count} ({manual_count} manual)" if manual_count > 0 else str(m.count)
+        curr_qc = [
+            curr_n_txt,
+            str(m.excluded_border_count),
+            _fmt_val(m.quality_alignment, 3),
+            _fmt_val(m.quality_coverage, 3),
+            _fmt_val(m.quality_score, 1),
+        ]
+        prev_qc = (
+            [
+                str(prev.count),
+                str(prev.excluded_border_count),
+                _fmt_val(prev.quality_alignment, 3),
+                _fmt_val(prev.quality_coverage, 3),
+                _fmt_val(prev.quality_score, 1),
+            ]
+            if prev is not None
+            else ["—"] * 5
+        )
+        self._set_visual_qc_rows(curr_qc, prev_qc)
 
         warn_lines = list(self._current_result.warnings)
         if m.sample_size_warning and m.warning_message:
@@ -1544,23 +2000,25 @@ class MainWindow(QMainWindow):
         if m.count == 0:
             self.lbl_summary.setText(
                 f"Valid objects: 0 (border excluded: {m.excluded_border_count}). "
-                "Try lowering param2 / min contrast or switching to Watershed."
+                "Try lowering param2 / min contrast or switching to EDCircles / Watershed v2."
             )
             return
 
-        prev_n = f" (prev. {prev.count})" if prev is not None else ""
+        unit = self._active_unit
+        u_sym = str(get_unit_spec(unit)["symbol"])
+        ml_tag = "  <b>[ISO ML]</b>" if m.miles_lantuejoul_applied else ""
         line1 = (
-            f"<b>N = {m.count}{prev_n}</b> (border excluded: {m.excluded_border_count})  |  "
-            f"<b>d<sub>mean</sub></b> = {_fmt_prev(m.mean_um, prev.mean_um if prev else None, 2, ' µm')}  |  "
-            f"<b>σ</b> = {_fmt_prev(m.std_um, prev.std_um if prev else None, 2, ' µm')}  "
-            f"(CV = {_fmt_val(m.cv_percent, 1, '%')})"
+            f"<b>d<sub>mean</sub></b> = {_fmt_len(m.mean_um, unit, with_suffix=True)}  |  "
+            f"<b>σ</b> = {_fmt_len(m.std_um, unit, with_suffix=True)}  "
+            f"(CV = {_fmt_val(m.cv_percent, 1, '%')}){ml_tag}"
         )
         line2 = (
-            f"<b>Number:</b> Dn10 = {_fmt_val(m.dn10_um, 2)} | Dn50 = {_fmt_val(m.dn50_um, 2)} | "
-            f"Dn90 = {_fmt_val(m.dn90_um, 2)} µm (Span = {_fmt_val(m.span_n, 2)})   ||   "
-            f"<b>Volume:</b> Dv10 = {_fmt_val(m.dv10_um, 2)} | Dv50 = {_fmt_val(m.dv50_um, 2)} | "
-            f"Dv90 = {_fmt_val(m.dv90_um, 2)} µm (Span = {_fmt_val(m.span_v, 2)})  |  "
-            f"<b>D[3,2]</b> = {_fmt_val(m.d32_um, 2)} µm  |  <b>D[4,3]</b> = {_fmt_val(m.d43_um, 2)} µm"
+            f"<b>Number:</b> Dn10 = {_fmt_len(m.dn10_um, unit)} | Dn50 = {_fmt_len(m.dn50_um, unit)} | "
+            f"Dn90 = {_fmt_len(m.dn90_um, unit)} {u_sym} (Span = {_fmt_val(m.span_n, 2)})   ||   "
+            f"<b>Volume:</b> Dv10 = {_fmt_len(m.dv10_um, unit)} | Dv50 = {_fmt_len(m.dv50_um, unit)} | "
+            f"Dv90 = {_fmt_len(m.dv90_um, unit)} {u_sym} (Span = {_fmt_val(m.span_v, 2)})  |  "
+            f"<b>D[3,2]</b> = {_fmt_len(m.d32_um, unit, with_suffix=True)}  |  "
+            f"<b>D[4,3]</b> = {_fmt_len(m.d43_um, unit, with_suffix=True)}"
         )
         self.lbl_summary.setText(f"{line1}<br>{line2}")
 
@@ -1569,50 +2027,83 @@ class MainWindow(QMainWindow):
             return
         m = self._current_result.metrics
         prev = self._prev_metrics
+        unit = self._active_unit
+        u = get_unit_spec(unit)
+        sym = str(u["symbol"])
+        tdec = int(u["table_decimals"])
+        f_unit = float(u["from_um"])
 
         rows = [
             ("Valid particle count (N)", str(m.count), str(prev.count) if prev else "—", "Particles included in statistics"),
             ("Border-excluded particles", str(m.excluded_border_count), str(prev.excluded_border_count) if prev else "—", "Spheres clipped by ROI frame"),
-            ("Mean diameter d_mean (µm)", _fmt_val(m.mean_um, 3), _fmt_val(prev.mean_um, 3) if prev else "—", "Arithmetic number mean"),
-            ("Standard deviation σ (µm, ddof=1)", _fmt_val(m.std_um, 3), _fmt_val(prev.std_um, 3) if prev else "—", "Sample standard deviation"),
+            (f"Mean diameter d_mean ({sym})", _fmt_len(m.mean_um, unit, tdec), _fmt_len(prev.mean_um, unit, tdec) if prev else "—", "Arithmetic number mean"),
+            (f"Standard deviation σ ({sym}, ddof=1)", _fmt_len(m.std_um, unit, tdec), _fmt_len(prev.std_um, unit, tdec) if prev else "—", "Sample standard deviation"),
             ("Coefficient of variation CV (%)", _fmt_val(m.cv_percent, 2), _fmt_val(prev.cv_percent, 2) if prev else "—", "σ / d_mean × 100"),
-            ("Dn10 (µm)", _fmt_val(m.dn10_um, 3), _fmt_val(prev.dn10_um, 3) if prev else "—", "10th percentile by number"),
-            ("Dn50 (µm — Median)", _fmt_val(m.dn50_um, 3), _fmt_val(prev.dn50_um, 3) if prev else "—", "50th percentile by number"),
-            ("Dn90 (µm)", _fmt_val(m.dn90_um, 3), _fmt_val(prev.dn90_um, 3) if prev else "—", "90th percentile by number"),
+            (f"Dn10 ({sym})", _fmt_len(m.dn10_um, unit, tdec), _fmt_len(prev.dn10_um, unit, tdec) if prev else "—", "10th percentile by number"),
+            (f"Dn50 ({sym} — Median)", _fmt_len(m.dn50_um, unit, tdec), _fmt_len(prev.dn50_um, unit, tdec) if prev else "—", "50th percentile by number"),
+            (f"Dn90 ({sym})", _fmt_len(m.dn90_um, unit, tdec), _fmt_len(prev.dn90_um, unit, tdec) if prev else "—", "90th percentile by number"),
             ("Number Span", _fmt_val(m.span_n, 3), _fmt_val(prev.span_n, 3) if prev else "—", "(Dn90 - Dn10) / Dn50"),
-            ("Dv10 (µm)", _fmt_val(m.dv10_um, 3), _fmt_val(prev.dv10_um, 3) if prev else "—", "10th percentile by volume (d³)"),
-            ("Dv50 (µm)", _fmt_val(m.dv50_um, 3), _fmt_val(prev.dv50_um, 3) if prev else "—", "Volume median (comparable to laser diffraction)"),
-            ("Dv90 (µm)", _fmt_val(m.dv90_um, 3), _fmt_val(prev.dv90_um, 3) if prev else "—", "90th percentile by volume (d³)"),
+            (f"Dv10 ({sym})", _fmt_len(m.dv10_um, unit, tdec), _fmt_len(prev.dv10_um, unit, tdec) if prev else "—", "10th percentile by volume (d³)"),
+            (f"Dv50 ({sym})", _fmt_len(m.dv50_um, unit, tdec), _fmt_len(prev.dv50_um, unit, tdec) if prev else "—", "Volume median (comparable to laser diffraction)"),
+            (f"Dv90 ({sym})", _fmt_len(m.dv90_um, unit, tdec), _fmt_len(prev.dv90_um, unit, tdec) if prev else "—", "90th percentile by volume (d³)"),
             ("Volume Span", _fmt_val(m.span_v, 3), _fmt_val(prev.span_v, 3) if prev else "—", "(Dv90 - Dv10) / Dv50"),
-            ("Sauter mean D[3,2] (µm)", _fmt_val(m.d32_um, 3), _fmt_val(prev.d32_um, 3) if prev else "—", "Σd³ / Σd² (surface-volume mean)"),
-            ("De Brouckere mean D[4,3] (µm)", _fmt_val(m.d43_um, 3), _fmt_val(prev.d43_um, 3) if prev else "—", "Σd⁴ / Σd³ (volume-weighted mean)"),
-            ("Min / Max (µm)", f"{_fmt_val(m.min_um, 2)} / {_fmt_val(m.max_um, 2)}", "—", "Observed diameter bounds"),
+            (f"Sauter mean D[3,2] ({sym})", _fmt_len(m.d32_um, unit, tdec), _fmt_len(prev.d32_um, unit, tdec) if prev else "—", "Σd³ / Σd² (surface-volume mean)"),
+            (f"De Brouckere mean D[4,3] ({sym})", _fmt_len(m.d43_um, unit, tdec), _fmt_len(prev.d43_um, unit, tdec) if prev else "—", "Σd⁴ / Σd³ (volume-weighted mean)"),
+            (f"Min / Max ({sym})", f"{_fmt_len(m.min_um, unit)} / {_fmt_len(m.max_um, unit)}", "—", "Observed diameter bounds"),
+            (
+                "Radial alignment A (0–1)",
+                _fmt_val(m.quality_alignment, 3),
+                _fmt_val(prev.quality_alignment, 3) if prev else "—",
+                "Gradient orientation alignment along detected circle edges (1 = ideal)",
+            ),
+            (
+                "Edge coverage C (0–1)",
+                _fmt_val(m.quality_coverage, 3),
+                _fmt_val(prev.quality_coverage, 3) if prev else "—",
+                "Fraction of circle perimeter supported by real image edges above noise",
+            ),
+            (
+                "Detection quality score Q",
+                _fmt_val(m.quality_score, 1),
+                _fmt_val(prev.quality_score, 1) if prev else "—",
+                "Composite quality score (rewards accurate spheres, penalizes false positives)",
+            ),
+            (
+                "ISO 13322-1 Miles-Lantuéjoul",
+                "Applied" if m.miles_lantuejoul_applied else "Off",
+                ("Applied" if prev.miles_lantuejoul_applied else "Off") if prev else "—",
+                "Frame-edge sampling bias correction W·H / ((W-d)(H-d))",
+            ),
         ]
         self.tbl_metrics.setRowCount(len(rows))
         for r_idx, (k, v, pv, desc) in enumerate(rows):
             for c_idx, txt in enumerate((k, v, pv, desc)):
                 self.tbl_metrics.setItem(r_idx, c_idx, QTableWidgetItem(txt))
 
-        # Raw particles table
+        # Raw particles table (numeric sorting on all numeric columns, ascending ID by default)
+        self.tbl_particles.setHorizontalHeaderItem(4, QTableWidgetItem(f"Diameter ({sym})"))
         self.tbl_particles.setSortingEnabled(False)
-        particles = self._current_result.particles
+        particles = sorted(self._current_result.particles, key=lambda item: item.id)
         self.tbl_particles.setRowCount(len(particles))
         for r_idx, p in enumerate(particles):
-            vals = [
-                str(p.id),
-                f"{p.x_px:.2f}",
-                f"{p.y_px:.2f}",
-                f"{p.radius_px:.2f}",
-                f"{p.diameter_um:.3f}",
-                _fmt_val(p.circularity, 3),
-                _fmt_val(p.eccentricity, 3),
-                _fmt_val(p.contrast, 1),
-                "Yes" if p.excluded_border else "No",
-                p.source,
+            row_items = [
+                _NumericTableWidgetItem(str(p.id), float(p.id)),
+                _NumericTableWidgetItem(f"{p.x_px:.2f}", float(p.x_px)),
+                _NumericTableWidgetItem(f"{p.y_px:.2f}", float(p.y_px)),
+                _NumericTableWidgetItem(f"{p.radius_px:.2f}", float(p.radius_px)),
+                _NumericTableWidgetItem(
+                    f"{p.diameter_um * f_unit:.{tdec}f}", float(p.diameter_um * f_unit)
+                ),
+                _NumericTableWidgetItem(_fmt_val(p.circularity, 3), p.circularity),
+                _NumericTableWidgetItem(_fmt_val(p.eccentricity, 3), p.eccentricity),
+                _NumericTableWidgetItem(_fmt_val(p.contrast, 1), p.contrast),
+                QTableWidgetItem("Yes" if p.excluded_border else "No"),
+                QTableWidgetItem(p.source),
             ]
-            for c_idx, txt in enumerate(vals):
-                self.tbl_particles.setItem(r_idx, c_idx, QTableWidgetItem(txt))
+            for c_idx, item in enumerate(row_items):
+                self.tbl_particles.setItem(r_idx, c_idx, item)
         self.tbl_particles.setSortingEnabled(True)
+        self.tbl_particles.sortItems(0, Qt.SortOrder.AscendingOrder)
 
     # ------------------------------------------------------------------
     # Circle Overlay Style (Color, Opacity, Linewidth)
@@ -1632,6 +2123,39 @@ class MainWindow(QMainWindow):
         self._style_color_button(self.btn_color_valid, self._circle_color)
         self._style_color_button(self.btn_color_border, self._circle_border_color)
         self._style_color_button(self.btn_color_manual, self._circle_manual_color)
+
+    def _refresh_plot_color_buttons(self) -> None:
+        self._style_color_button(self.btn_color_num, self._plot_number_color)
+        self._style_color_button(self.btn_color_vol, self._plot_volume_color)
+
+    def _pick_plot_color(self, target: str) -> None:
+        cur_hex, title = (
+            (self._plot_number_color, "Number Distribution Color")
+            if target == "number"
+            else (self._plot_volume_color, "Volume Distribution Color")
+        )
+        chosen = QColorDialog.getColor(QColor(cur_hex), self, title)
+        if not chosen.isValid():
+            return
+        if target == "number":
+            self._plot_number_color = chosen.name()
+        else:
+            self._plot_volume_color = chosen.name()
+        self._refresh_plot_color_buttons()
+        self._redraw_distribution_only()
+
+    def _reset_plot_style(self) -> None:
+        self._suppress_signals = True
+        try:
+            self.spn_plot_font.setValue(10.0)
+            self._plot_number_color = "#1f77b4"
+            self._plot_volume_color = "#e65100"
+            self._refresh_plot_color_buttons()
+            self._set_combo_data(self.cmb_legend_loc, "lower right")
+            self._set_combo_data(self.cmb_metrics_loc, "upper right")
+        finally:
+            self._suppress_signals = False
+        self._redraw_distribution_only()
 
     def _pick_circle_color(self, target: str) -> None:
         current_map = {
@@ -1671,6 +2195,7 @@ class MainWindow(QMainWindow):
             circle_alpha=params.circle_alpha,
             circle_linewidth=params.circle_linewidth,
             show_centers=params.show_centers,
+            show_circles=params.show_circles,
         )
         if updated:
             self.image_canvas.refresh()
@@ -1701,6 +2226,7 @@ class MainWindow(QMainWindow):
         self.spn_circle_alpha.blockSignals(False)
         self.sld_circle_alpha.blockSignals(False)
         self.spn_circle_lw.setValue(1.5)
+        self.chk_show_circles.setChecked(True)
         self.chk_show_centers.setChecked(True)
         self._apply_circle_style_fast()
 
@@ -1739,20 +2265,24 @@ class MainWindow(QMainWindow):
             self._set_canvas_mode("view")
             return
 
-        length_um, ok = QInputDialog.getDouble(
+        u = get_unit_spec(self._active_unit)
+        sym = str(u["symbol"])
+        scale_dec = int(u["scale_decimals"])
+        length_val, ok = QInputDialog.getDouble(
             self,
             "Scale Bar Calibration",
-            f"Measured distance: {dist_px:.2f} pixels.\nKnown physical length (in µm):",
+            f"Measured distance: {dist_px:.2f} pixels.\nKnown physical length (in {sym}):",
             100.0,
-            0.01,
+            0.001,
             1_000_000.0,
             3,
         )
-        if ok and length_um > 0:
-            nm_per_px = (length_um * 1000.0) / dist_px
-            self.spn_scale.setValue(nm_per_px)
+        if ok and length_val > 0:
+            scale_in_unit = length_val / dist_px
+            self.spn_scale.setValue(scale_in_unit)
             self.statusBar().showMessage(
-                f"Calibration applied: {length_um:.3g} µm / {dist_px:.2f} px = {nm_per_px:.2f} nm/px."
+                f"Calibration applied: {length_val:.4g} {sym} / {dist_px:.2f} px = "
+                f"{scale_in_unit:.{scale_dec}f} {sym}/px."
             )
         self._set_canvas_mode("view")
 
@@ -1800,17 +2330,36 @@ class MainWindow(QMainWindow):
             )
         )
         self._recompute_after_manual_edit(
-            f"Added manual sphere #{next_id} (d = {d_um:.2f} µm)."
+            f"Added manual sphere #{next_id} (d = {_fmt_len(d_um, self._active_unit, with_suffix=True)})."
         )
 
     def _recompute_after_manual_edit(self, status_msg: str) -> None:
         if self._current_result is None:
             return
-        self._current_result.metrics = compute_metrics(
+        roi_shape = (
+            (self._roi_rgb.shape[0], self._roi_rgb.shape[1])
+            if self._roi_rgb is not None
+            else None
+        )
+        new_m = compute_metrics(
             self._current_result.particles,
             exclude_border=self._current_result.params.exclude_border,
             min_sample_warning=self._current_result.params.min_sample_warning,
+            use_miles_lantuejoul=self._current_result.params.use_miles_lantuejoul,
+            roi_shape=roi_shape,
+            border_margin_px=self._current_result.params.border_margin_px,
         )
+        if self._roi_rgb is not None:
+            ref_gray = _extract_channel(self._roi_rgb, self._current_result.params.color_channel)
+            qa, qc, qq = compute_detection_quality(
+                ref_gray,
+                self._current_result.particles,
+                exclude_border=self._current_result.params.exclude_border,
+            )
+            new_m.quality_alignment = qa
+            new_m.quality_coverage = qc
+            new_m.quality_score = qq
+        self._current_result.metrics = new_m
         self._redraw_visuals(preserve_view=True)
         self._tables_dirty = True
         if self.main_tabs.currentIndex() == 1:
@@ -1959,6 +2508,23 @@ class MainWindow(QMainWindow):
         self.btn_cancel_batch.setEnabled(False)
         self.btn_export_batch.setEnabled(len(batch.image_results) > 0)
 
+        unit = batch.params.display_unit
+        sym = str(get_unit_spec(unit)["symbol"])
+        self.tbl_batch.setHorizontalHeaderLabels(
+            [
+                "Image",
+                "N",
+                "Border",
+                f"d_mean ({sym})",
+                f"σ ({sym})",
+                f"Dn50 ({sym})",
+                f"Dv50 ({sym})",
+                f"D[3,2] ({sym})",
+                f"D[4,3] ({sym})",
+                "Status",
+            ]
+        )
+
         n_rows = len(batch.image_results) + len(batch.errors) + 1
         self.tbl_batch.setRowCount(n_rows)
 
@@ -1969,12 +2535,12 @@ class MainWindow(QMainWindow):
                 res.image_name,
                 str(m.count),
                 str(m.excluded_border_count),
-                _fmt_val(m.mean_um, 2),
-                _fmt_val(m.std_um, 2),
-                _fmt_val(m.dn50_um, 2),
-                _fmt_val(m.dv50_um, 2),
-                _fmt_val(m.d32_um, 2),
-                _fmt_val(m.d43_um, 2),
+                _fmt_len(m.mean_um, unit),
+                _fmt_len(m.std_um, unit),
+                _fmt_len(m.dn50_um, unit),
+                _fmt_len(m.dv50_um, unit),
+                _fmt_len(m.d32_um, unit),
+                _fmt_len(m.d43_um, unit),
                 "OK" if m.count > 0 else "0 detected",
             ]
             for c_idx, txt in enumerate(vals):
@@ -1994,12 +2560,12 @@ class MainWindow(QMainWindow):
             "GLOBAL AGGREGATED",
             str(gm.count),
             str(gm.excluded_border_count),
-            _fmt_val(gm.mean_um, 2),
-            _fmt_val(gm.std_um, 2),
-            _fmt_val(gm.dn50_um, 2),
-            _fmt_val(gm.dv50_um, 2),
-            _fmt_val(gm.d32_um, 2),
-            _fmt_val(gm.d43_um, 2),
+            _fmt_len(gm.mean_um, unit),
+            _fmt_len(gm.std_um, unit),
+            _fmt_len(gm.dn50_um, unit),
+            _fmt_len(gm.dv50_um, unit),
+            _fmt_len(gm.d32_um, unit),
+            _fmt_len(gm.d43_um, unit),
             f"{len(batch.image_results)} images",
         ]
         for c_idx, txt in enumerate(global_vals):
@@ -2009,6 +2575,12 @@ class MainWindow(QMainWindow):
             item.setFont(font)
             self.tbl_batch.setItem(row_i, c_idx, item)
 
+        roi_shapes = {
+            (r.roi_bounds[1] - r.roi_bounds[0], r.roi_bounds[3] - r.roi_bounds[2])
+            for r in batch.image_results
+        }
+        uniform_roi = next(iter(roi_shapes)) if len(roi_shapes) == 1 else None
+
         draw_distribution(
             self.batch_dist_canvas.ax,
             batch.all_particles,
@@ -2016,17 +2588,19 @@ class MainWindow(QMainWindow):
             batch.params,
             title=f"Global Aggregated Distribution ({len(batch.image_results)} images)",
             compact_text=True,
+            roi_shape=uniform_roi,
         )
+        self.batch_dist_canvas.reset_nav_history()
         self.batch_dist_canvas.refresh()
 
         self.lbl_batch_summary.setText(
             f"<b>Batch complete: {len(batch.image_results)} images processed</b> "
             f"({len(batch.errors)} errors)  |  <b>Total N = {gm.count}</b>  |  "
-            f"d<sub>mean</sub> = {_fmt_val(gm.mean_um, 2, ' µm')}  |  "
-            f"Dn50 = {_fmt_val(gm.dn50_um, 2, ' µm')}  |  "
-            f"Dv50 = {_fmt_val(gm.dv50_um, 2, ' µm')}  |  "
-            f"D[3,2] = {_fmt_val(gm.d32_um, 2, ' µm')}  |  "
-            f"D[4,3] = {_fmt_val(gm.d43_um, 2, ' µm')}"
+            f"d<sub>mean</sub> = {_fmt_len(gm.mean_um, unit, with_suffix=True)}  |  "
+            f"Dn50 = {_fmt_len(gm.dn50_um, unit, with_suffix=True)}  |  "
+            f"Dv50 = {_fmt_len(gm.dv50_um, unit, with_suffix=True)}  |  "
+            f"D[3,2] = {_fmt_len(gm.d32_um, unit, with_suffix=True)}  |  "
+            f"D[4,3] = {_fmt_len(gm.d43_um, unit, with_suffix=True)}"
         )
         self.statusBar().showMessage(
             f"Batch complete: {len(batch.image_results)} images, {gm.count} valid spheres aggregated."

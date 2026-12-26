@@ -1,4 +1,4 @@
-"""Microscopy image preprocessing and sphere detection engines (sub-pixel Hough ALT & Watershed)."""
+"""Microscopy image preprocessing and sphere detection engines (Hough ALT, EDCircles NFA & Watershed v2)."""
 
 from __future__ import annotations
 
@@ -10,10 +10,11 @@ import cv2 as cv
 import numpy as np
 from scipy import ndimage as ndi
 from skimage.feature import peak_local_max
+from skimage.filters import threshold_sauvola
 from skimage.measure import regionprops
-from skimage.morphology import disk, opening
+from skimage.morphology import disk, h_maxima, opening
 from skimage.restoration import rolling_ball
-from skimage.segmentation import watershed
+from skimage.segmentation import find_boundaries, watershed
 
 from .image_io import crop_image, extract_scale_from_metadata, load_image_rgb
 from .metrology import compute_metrics
@@ -202,18 +203,238 @@ def _detect_hough(
     return raw, warnings
 
 
+def taubin_circle_fit(xs: np.ndarray, ys: np.ndarray) -> tuple[float, float, float] | None:
+    """Non-iterative algebraic Taubin circle fit (accurate even on partially occluded arcs)."""
+    x = np.asarray(xs, dtype=np.float64)
+    y = np.asarray(ys, dtype=np.float64)
+    if x.size < 5:
+        return None
+    mx, my = float(np.mean(x)), float(np.mean(y))
+    u = x - mx
+    v = y - my
+    z = u * u + v * v
+
+    m_xx = float(np.mean(u * u))
+    m_yy = float(np.mean(v * v))
+    m_xy = float(np.mean(u * v))
+    m_xz = float(np.mean(u * z))
+    m_yz = float(np.mean(v * z))
+    m_zz = float(np.mean(z * z))
+    m_z = m_xx + m_yy
+    if m_z < 1e-10:
+        return None
+
+    cov_xy = m_xx * m_yy - m_xy * m_xy
+    var_z = m_zz - m_z * m_z
+    a3 = 4.0 * m_z
+    a2 = -3.0 * m_z * m_z - m_zz
+    a1 = var_z * m_z + 4.0 * cov_xy * m_z - m_xz * m_xz - m_yz * m_yz
+    a0 = (
+        m_xz * (m_xz * m_yy - m_yz * m_xy)
+        + m_yz * (m_yz * m_xx - m_xz * m_xy)
+        - var_z * cov_xy
+    )
+    a22 = a2 + a2
+    a33 = a3 + a3 + a3
+
+    eta = 0.0
+    y_val = a0
+    for _ in range(25):
+        dy = a1 + eta * (a22 + a33 * eta)
+        if abs(dy) < 1e-14:
+            break
+        eta_new = eta - y_val / dy
+        if not math.isfinite(eta_new) or abs(eta_new - eta) < 1e-11:
+            eta = eta_new
+            break
+        eta = eta_new
+        y_val = a0 + eta * (a1 + eta * (a2 + eta * a3))
+
+    det = eta * eta - eta * m_z + cov_xy
+    if abs(det) < 1e-12:
+        return None
+    uc = (m_xz * (m_yy - eta) - m_yz * m_xy) / (2.0 * det)
+    vc = (m_yz * (m_xx - eta) - m_xz * m_xy) / (2.0 * det)
+    r2 = uc * uc + vc * vc + m_z + 2.0 * eta
+    if r2 <= 0 or not math.isfinite(r2):
+        return None
+    return float(uc + mx), float(vc + my), float(math.sqrt(r2))
+
+
+def refine_radii_subpixel(
+    gray: np.ndarray,
+    detections: list[dict[str, Any]],
+    min_r: float,
+    max_r: float,
+    search_px: float = 2.5,
+    n_angles: int = 36,
+) -> list[dict[str, Any]]:
+    """Snap each detected radius to the sub-pixel peak of the outward radial gradient profile."""
+    if not detections:
+        return detections
+    search = max(0.5, float(search_px))
+    h, w = gray.shape[:2]
+    g_f = gray.astype(np.float32)
+    gx = cv.Scharr(g_f, cv.CV_32F, 1, 0) / 16.0
+    gy = cv.Scharr(g_f, cv.CV_32F, 0, 1) / 16.0
+
+    angles = np.linspace(0.0, 2.0 * np.pi, n_angles, endpoint=False)
+    cos_a = np.cos(angles)
+    sin_a = np.sin(angles)
+    n_steps = max(7, int(round(search * 4.0)) | 1)
+    deltas = np.linspace(-search, search, n_steps)
+    step_dr = float(deltas[1] - deltas[0]) if deltas.size > 1 else 0.5
+
+    for det in detections:
+        cx = float(det["x_px"])
+        cy = float(det["y_px"])
+        r0 = float(det["radius_px"])
+        prof = np.zeros(deltas.size, dtype=np.float64)
+        for idx, dr in enumerate(deltas):
+            rr = r0 + float(dr)
+            if rr < 1.5:
+                continue
+            fx = cx + rr * cos_a
+            fy = cy + rr * sin_a
+            valid = (fx >= 0.0) & (fx < w - 1.0) & (fy >= 0.0) & (fy < h - 1.0)
+            if np.count_nonzero(valid) < n_angles // 2:
+                continue
+            fxv = fx[valid]
+            fyv = fy[valid]
+            x0 = np.floor(fxv).astype(np.int32)
+            y0 = np.floor(fyv).astype(np.int32)
+            dx = fxv - x0
+            dy = fyv - y0
+            w00 = (1.0 - dx) * (1.0 - dy)
+            w10 = dx * (1.0 - dy)
+            w01 = (1.0 - dx) * dy
+            w11 = dx * dy
+            gxv = (
+                w00 * gx[y0, x0]
+                + w10 * gx[y0, x0 + 1]
+                + w01 * gx[y0 + 1, x0]
+                + w11 * gx[y0 + 1, x0 + 1]
+            )
+            gyv = (
+                w00 * gy[y0, x0]
+                + w10 * gy[y0, x0 + 1]
+                + w01 * gy[y0 + 1, x0]
+                + w11 * gy[y0 + 1, x0 + 1]
+            )
+            radial_grad = gxv * cos_a[valid] + gyv * sin_a[valid]
+            prof[idx] = abs(float(np.mean(radial_grad)))
+
+        best_i = int(np.argmax(prof))
+        if prof[best_i] <= 1e-6:
+            continue
+        dr_best = float(deltas[best_i])
+        if 0 < best_i < deltas.size - 1:
+            y0, y1, y2 = prof[best_i - 1], prof[best_i], prof[best_i + 1]
+            denom = y0 - 2.0 * y1 + y2
+            if abs(denom) > 1e-9:
+                shift = max(-0.5, min(0.5, 0.5 * (y0 - y2) / denom))
+                dr_best += shift * step_dr
+
+        r_new = max(min_r, r0 + dr_best)
+        if math.isfinite(max_r):
+            r_new = min(max_r, r_new)
+        det["radius_px"] = float(r_new)
+
+    return detections
+
+
+def _detect_edcircles(
+    gray: np.ndarray, params: DetectionParams
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Detect spheres via OpenCV ximgproc EdgeDrawing + a-contrario Helmholtz NFA validation."""
+    warnings: list[str] = []
+    if not (hasattr(cv, "ximgproc") and hasattr(cv.ximgproc, "createEdgeDrawing")):
+        warnings.append(
+            "EDCircles engine requires opencv-contrib-python (cv2.ximgproc not found). "
+            "Install opencv-contrib-python or switch to Hough ALT / Watershed."
+        )
+        return [], warnings
+
+    min_r = max(2.0, float(params.min_radius_px))
+    max_r = float(params.max_radius_px) if int(params.max_radius_px) > 0 else float("inf")
+    if max_r < min_r:
+        warnings.append(
+            f"maxRadius ({int(max_r)} px) < minRadius ({int(min_r)} px): maxRadius adjusted."
+        )
+        max_r = min_r + 1.0
+
+    ed = cv.ximgproc.createEdgeDrawing()
+    ep = ed.Params()
+    ep.PFmode = bool(params.ed_pf_mode)
+    ep.NFAValidation = bool(params.ed_nfa_validation)
+    ep.MinPathLength = max(10, int(round(min_r * 2.5)))
+    if not ep.PFmode:
+        ep.GradientThresholdValue = max(1, int(params.ed_gradient_threshold))
+        ep.AnchorThresholdValue = max(0, int(params.ed_anchor_threshold))
+    ed.setParams(ep)
+
+    ed.detectEdges(gray)
+    ellipses = ed.detectEllipses()
+    if ellipses is None or len(ellipses) == 0:
+        return [], warnings
+
+    min_aspect = min(1.0, max(0.1, float(params.ed_min_aspect_ratio)))
+    raw: list[dict[str, Any]] = []
+    for item in ellipses:
+        v = np.asarray(item).flatten()
+        if v.size < 5:
+            continue
+        cx, cy = float(v[0]), float(v[1])
+        r_circ = float(v[2])
+        a, b = float(v[3]), float(v[4])
+        if r_circ > 0:
+            r = r_circ
+            aspect = 1.0
+        elif a > 0 and b > 0:
+            aspect = min(a, b) / max(a, b)
+            if aspect < min_aspect:
+                continue
+            r = math.sqrt(a * b)
+        else:
+            continue
+
+        if (
+            min_r <= r <= max_r
+            and math.isfinite(cx)
+            and math.isfinite(cy)
+            and math.isfinite(r)
+        ):
+            ecc = math.sqrt(max(0.0, 1.0 - aspect * aspect))
+            raw.append(
+                {
+                    "x_px": cx,
+                    "y_px": cy,
+                    "radius_px": r,
+                    "circularity": aspect,
+                    "eccentricity": ecc,
+                }
+            )
+
+    return raw, warnings
+
+
 def _detect_watershed(
     gray: np.ndarray, params: DetectionParams
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Thresholding + Euclidean Distance Transform + Watershed with shape filtering."""
+    """Thresholding (Otsu/Sauvola/Adaptive/Manual) + H-maxima/EDT Watershed + optional Taubin arc fit."""
     warnings: list[str] = []
 
     thresh_mode = params.ws_threshold_method
     dark = bool(params.ws_dark_objects)
 
-    if thresh_mode == "otsu":
+    if thresh_mode == "sauvola":
+        win = _make_odd(params.ws_sauvola_window, minimum=3)
+        thr = threshold_sauvola(gray, window_size=win, k=float(params.ws_sauvola_k))
+        binary = (gray < thr) if dark else (gray > thr)
+    elif thresh_mode == "otsu":
         flag = (cv.THRESH_BINARY_INV if dark else cv.THRESH_BINARY) + cv.THRESH_OTSU
         _, binary_u8 = cv.threshold(gray, 0, 255, flag)
+        binary = binary_u8 > 0
     elif thresh_mode == "adaptive":
         block = _make_odd(params.ws_adaptive_block_size, minimum=3)
         flag = cv.THRESH_BINARY_INV if dark else cv.THRESH_BINARY
@@ -225,11 +446,11 @@ def _detect_watershed(
             block,
             float(params.ws_adaptive_c),
         )
+        binary = binary_u8 > 0
     else:
         flag = cv.THRESH_BINARY_INV if dark else cv.THRESH_BINARY
         _, binary_u8 = cv.threshold(gray, int(params.ws_manual_threshold), 255, flag)
-
-    binary = binary_u8 > 0
+        binary = binary_u8 > 0
 
     # Light morphological opening + fill internal holes (e.g. bright optical reflections)
     open_r = int(params.ws_morph_open_radius)
@@ -240,19 +461,6 @@ def _detect_watershed(
     if not np.any(binary):
         return [], warnings
 
-    # Separate touching spheres via distance transform + watershed
-    distance = ndi.distance_transform_edt(binary)
-    min_dist = max(1, int(params.ws_min_distance))
-    coords = peak_local_max(distance, min_distance=min_dist, labels=binary.astype(np.int32))
-
-    if coords.size == 0:
-        return [], warnings
-
-    markers_mask = np.zeros(distance.shape, dtype=bool)
-    markers_mask[tuple(coords.T)] = True
-    markers, _ = ndi.label(markers_mask)
-    labels = watershed(-distance, markers, mask=binary)
-
     min_r = max(1.0, float(params.min_radius_px))
     max_r = float(params.max_radius_px) if int(params.max_radius_px) > 0 else float("inf")
     if max_r < min_r:
@@ -261,17 +469,45 @@ def _detect_watershed(
         )
         max_r = min_r + 1.0
 
+    # Separate touching spheres via distance transform + watershed
+    distance = ndi.distance_transform_edt(binary)
+    if bool(params.ws_use_h_maxima):
+        dist_smooth = cv.GaussianBlur(
+            distance.astype(np.float32), (0, 0), sigmaX=min(4.0, max(1.0, min_r * 0.25))
+        )
+        h_val = max(1.5, min_r * max(0.05, float(params.ws_h_rel)))
+        peaks = h_maxima(dist_smooth, h=h_val)
+        markers, _ = ndi.label(peaks)
+        if markers.max() == 0:
+            return [], warnings
+        labels = watershed(-dist_smooth, markers, mask=binary)
+    else:
+        min_dist = max(1, int(params.ws_min_distance))
+        coords = peak_local_max(distance, min_distance=min_dist, labels=binary.astype(np.int32))
+        if coords.size == 0:
+            return [], warnings
+        markers_mask = np.zeros(distance.shape, dtype=bool)
+        markers_mask[tuple(coords.T)] = True
+        markers, _ = ndi.label(markers_mask)
+        labels = watershed(-distance, markers, mask=binary)
+
     min_circ = float(params.ws_min_circularity)
     max_ecc = float(params.ws_max_eccentricity)
+    use_taubin = bool(params.ws_use_taubin_fit)
+    bg_dilated = ndi.binary_dilation(~binary, iterations=1) if use_taubin else None
 
     raw: list[dict[str, Any]] = []
     for prop in regionprops(labels):
         area = float(prop.area)
         if area <= 0:
             continue
-        radius = math.sqrt(area / math.pi)
-        if radius < min_r or radius > max_r:
-            continue
+        r_eq = math.sqrt(area / math.pi)
+        if use_taubin:
+            if r_eq < min_r * 0.7 or r_eq > max_r * 1.15:
+                continue
+        else:
+            if r_eq < min_r or r_eq > max_r:
+                continue
 
         perim = float(prop.perimeter)
         if perim <= 1e-6:
@@ -282,16 +518,39 @@ def _detect_watershed(
         if circularity < min_circ or eccentricity > max_ecc:
             continue
 
-        cy, cx = prop.centroid
-        raw.append(
-            {
-                "x_px": float(cx),
-                "y_px": float(cy),
-                "radius_px": radius,
-                "circularity": circularity,
-                "eccentricity": eccentricity,
-            }
-        )
+        cy, cx = float(prop.centroid[0]), float(prop.centroid[1])
+        r_final = r_eq
+
+        if use_taubin and bg_dilated is not None:
+            minr, minc, maxr, maxc = prop.bbox
+            sub_mask = prop.image
+            bnd = find_boundaries(sub_mask, mode="inner")
+            sub_bg = bg_dilated[minr:maxr, minc:maxc]
+            free_arc = bnd & sub_bg
+            by, bx = np.nonzero(free_arc)
+            if bx.size >= max(10, int(0.35 * perim)):
+                fit = taubin_circle_fit(bx + minc, by + minr)
+                if fit is not None:
+                    fcx, fcy, fr_inner = fit
+                    # mode="inner" pixels sit 0.5 px inside the true continuous disk boundary
+                    fr = fr_inner + 0.5
+                    if (
+                        min_r <= fr <= max_r
+                        and fr <= r_eq * 1.45
+                        and math.hypot(fcx - cx, fcy - cy) <= r_eq * 0.65
+                    ):
+                        cx, cy, r_final = fcx, fcy, fr
+
+        if min_r <= r_final <= max_r:
+            raw.append(
+                {
+                    "x_px": cx,
+                    "y_px": cy,
+                    "radius_px": r_final,
+                    "circularity": circularity,
+                    "eccentricity": eccentricity,
+                }
+            )
 
     return raw, warnings
 
@@ -397,6 +656,109 @@ def is_touching_border(
     )
 
 
+def compute_detection_quality(
+    ref_gray: np.ndarray,
+    particles: list[DetectedParticle],
+    exclude_border: bool = True,
+    n_angles: int = 36,
+) -> tuple[float | None, float | None, float | None]:
+    """Compute unsupervised physics-based detection quality metrics (A, C, Q).
+
+    Evaluated on the unblurred source channel so preprocessing and engine settings
+    remain strictly comparable on the same image:
+      - A (Radial Alignment, 0..1): gradient orientation consistency along circle perimeter.
+      - C (Edge Coverage, 0..1): fraction of perimeter supported by edges above noise floor.
+      - Q (Quality Score): sum(q_i for q_i >= 0.25) - 1.5 * sum(0.25 - q_i for q_i < 0.25),
+        where q_i = A_i * C_i * tanh(SNR_i / 3).
+    """
+    active = [
+        p
+        for p in particles
+        if not (exclude_border and p.excluded_border)
+        and math.isfinite(p.radius_px)
+        and p.radius_px > 0.0
+    ]
+    if not active:
+        return None, None, None
+
+    h, w = ref_gray.shape[:2]
+    if h < 4 or w < 4:
+        return None, None, None
+
+    # Estimate raw pixel noise via robust Laplacian MAD, then evaluate gradients at a
+    # fixed Gaussian derivative scale (sigma_g = 1.0 px) with analytical noise propagation
+    # sigma_sm = sigma_raw / (2 * sqrt(pi) * sigma_g). This keeps A, C, Q immune to
+    # pixel-to-pixel SEM shot noise while remaining independent of user preprocessing.
+    g_raw = ref_gray.astype(np.float32)
+    lap = cv.Laplacian(g_raw, cv.CV_32F)
+    raw_sigma = float(np.median(np.abs(lap)) * 1.4826 / math.sqrt(6.0))
+    sigma_g = 1.0
+    g = cv.GaussianBlur(g_raw, (0, 0), sigmaX=sigma_g)
+    noise_sigma = max(1.0, raw_sigma / (2.0 * math.sqrt(math.pi) * sigma_g))
+    edge_thresh = max(4.0, 2.0 * noise_sigma)
+
+    gx = cv.Scharr(g, cv.CV_32F, 1, 0) / 16.0
+    gy = cv.Scharr(g, cv.CV_32F, 0, 1) / 16.0
+    gmag = np.hypot(gx, gy)
+
+    angles = np.linspace(0.0, 2.0 * np.pi, n_angles, endpoint=False)
+    cos_a = np.cos(angles)[None, :]  # (1, n_angles)
+    sin_a = np.sin(angles)[None, :]  # (1, n_angles)
+
+    cx = np.array([p.x_px for p in active], dtype=np.float64)[:, None]
+    cy = np.array([p.y_px for p in active], dtype=np.float64)[:, None]
+    rad = np.array([p.radius_px for p in active], dtype=np.float64)[:, None]
+
+    # Perimeter sampling for A and C
+    px = np.rint(cx + rad * cos_a).astype(np.int32)
+    py = np.rint(cy + rad * sin_a).astype(np.int32)
+    valid = (px >= 0) & (px < w) & (py >= 0) & (py < h)
+    valid_counts = np.sum(valid, axis=1)
+    keep = valid_counts >= (n_angles // 2)
+    if not np.any(keep):
+        return None, None, None
+
+    px = np.clip(px[keep], 0, w - 1)
+    py = np.clip(py[keep], 0, h - 1)
+    valid_k = valid[keep]
+    valid_f = valid_k.astype(np.float64)
+    cnt = valid_counts[keep].astype(np.float64)
+
+    gxv = gx[py, px]
+    gyv = gy[py, px]
+    gmv = gmag[py, px]
+
+    dot = (gxv * cos_a + gyv * sin_a) / (gmv + 1e-6)
+    a_arr = np.abs(np.sum(dot * valid_f, axis=1) / cnt)
+    c_arr = np.sum((gmv >= edge_thresh) & valid_k, axis=1) / cnt
+
+    # Vectorized inner-disk vs outer-ring contrast SNR along the same rays
+    cx_k, cy_k, rad_k = cx[keep], cy[keep], rad[keep]
+    r_in1 = np.maximum(0.5, 0.35 * rad_k)
+    r_in2 = np.maximum(0.8, 0.65 * rad_k)
+    r_out = np.maximum(rad_k + 2.0, 1.25 * rad_k)
+
+    def _ring_mean(rr: np.ndarray) -> np.ndarray:
+        rx = np.rint(cx_k + rr * cos_a).astype(np.int32)
+        ry = np.rint(cy_k + rr * sin_a).astype(np.int32)
+        rv = (rx >= 0) & (rx < w) & (ry >= 0) & (ry < h)
+        r_cnt = np.maximum(1.0, np.sum(rv, axis=1).astype(np.float64))
+        vals = g[np.clip(ry, 0, h - 1), np.clip(rx, 0, w - 1)]
+        return np.sum(vals * rv, axis=1) / r_cnt
+
+    inner_mean = 0.5 * (_ring_mean(r_in1) + _ring_mean(r_in2))
+    outer_mean = _ring_mean(r_out)
+    snr_arr = np.abs(inner_mean - outer_mean) / (noise_sigma + 1e-6)
+
+    q_arr = a_arr * c_arr * np.tanh(snr_arr / 3.0)
+    q_thr = 0.25
+    good_sum = float(np.sum(q_arr[q_arr >= q_thr]))
+    weak_pen = float(np.sum(q_thr - q_arr[q_arr < q_thr]))
+    score_q = good_sum - 1.5 * weak_pen
+
+    return float(np.mean(a_arr)), float(np.mean(c_arr)), score_q
+
+
 def analyze_image_array(
     image_rgb: np.ndarray,
     params: DetectionParams,
@@ -415,11 +777,23 @@ def analyze_image_array(
 
     gray = preprocess_image(roi_rgb, params)
 
-    if params.detector == "watershed":
+    if params.detector == "edcircles":
+        raw_dets, det_warnings = _detect_edcircles(gray, params)
+    elif params.detector == "watershed":
         raw_dets, det_warnings = _detect_watershed(gray, params)
     else:
         raw_dets, det_warnings = _detect_hough(gray, params)
     warnings.extend(det_warnings)
+
+    # Optional universal sub-pixel radial edge refinement (corrects Becke / halo bias)
+    if params.use_radial_refinement and raw_dets:
+        min_r = max(1.0, float(params.min_radius_px))
+        max_r = float(params.max_radius_px) if int(params.max_radius_px) > 0 else float("inf")
+        if max_r < min_r:
+            max_r = min_r + 1.0
+        raw_dets = refine_radii_subpixel(
+            gray, raw_dets, min_r=min_r, max_r=max_r, search_px=float(params.radial_search_px)
+        )
 
     # Compute local contrast only when filter is enabled or particle count is moderate
     min_contrast = max(0.0, float(params.min_contrast))
@@ -469,7 +843,19 @@ def analyze_image_array(
         particles=particles,
         exclude_border=params.exclude_border,
         min_sample_warning=params.min_sample_warning,
+        use_miles_lantuejoul=params.use_miles_lantuejoul,
+        roi_shape=(roi_h, roi_w),
+        border_margin_px=params.border_margin_px,
     )
+
+    # Unsupervised detection quality metrics (A, C, Q) evaluated on unblurred source channel
+    ref_gray = _extract_channel(roi_rgb, params.color_channel)
+    q_align, q_cov, q_score = compute_detection_quality(
+        ref_gray, particles, exclude_border=params.exclude_border
+    )
+    metrics.quality_alignment = q_align
+    metrics.quality_coverage = q_cov
+    metrics.quality_score = q_score
 
     result = ImageAnalysisResult(
         image_path=image_path,

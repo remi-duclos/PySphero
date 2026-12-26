@@ -102,17 +102,19 @@ def extract_scale_from_metadata(path: str | Path) -> tuple[float | None, str]:
                             return val * 1000.0, f"OME-TIFF metadata ({val:.4g} µm/px)"
                         if unit == "nm":
                             return val, f"OME-TIFF metadata ({val:.4g} nm/px)"
+                        if unit == "mm":
+                            return val * 1_000_000.0, f"OME-TIFF metadata ({val:.4g} mm/px)"
 
                 # 2. Standard TIFF resolution (ignore common screen defaults like 72/96/150/300 DPI)
                 x_res = _rational_to_float(tags.get(282))
                 res_unit = tags.get(296)  # 2 = inch, 3 = centimeter
                 if x_res and res_unit == 3:
                     nm_per_px = 1e7 / x_res
-                    if 1.0 <= nm_per_px <= 1e5:
+                    if 0.01 <= nm_per_px <= 1e7:
                         return nm_per_px, f"TIFF XResolution ({x_res:.4g} px/cm)"
                 elif x_res and res_unit == 2 and x_res not in {72.0, 96.0, 150.0, 300.0}:
                     nm_per_px = 2.54e7 / x_res
-                    if 1.0 <= nm_per_px <= 1e5:
+                    if 0.01 <= nm_per_px <= 1e7:
                         return nm_per_px, f"TIFF XResolution ({x_res:.4g} px/in)"
 
             # 3. Standard EXIF fallback
@@ -122,7 +124,7 @@ def extract_scale_from_metadata(path: str | Path) -> tuple[float | None, str]:
                 res_unit = exif.get(296)
                 if x_res and res_unit == 3:
                     nm_per_px = 1e7 / x_res
-                    if 1.0 <= nm_per_px <= 1e5:
+                    if 0.01 <= nm_per_px <= 1e7:
                         return nm_per_px, f"EXIF XResolution ({x_res:.4g} px/cm)"
     except Exception:
         return None, ""

@@ -5,40 +5,59 @@ from __future__ import annotations
 import numpy as np
 from matplotlib.axes import Axes
 from matplotlib.collections import PatchCollection
+from matplotlib.colors import to_hex, to_rgb
 from matplotlib.figure import Figure
 from matplotlib.patches import Circle
 
-from .metrology import compute_bounded_kde, compute_histogram_edges
-from .models import DetectedParticle, DetectionParams, SizeMetrics
+from .metrology import compute_bounded_kde, compute_histogram_edges, miles_lantuejoul_weights
+from .models import DetectedParticle, DetectionParams, SizeMetrics, get_unit_spec
 
 
-def format_metrics_box(metrics: SizeMetrics, dist_mode: str = "both") -> str:
+def _darken_hex(color: str, factor: float = 0.72) -> str:
+    """Return a slightly darker shade of a hex/named color for crisp KDE & edge strokes."""
+    try:
+        r, g, b = to_rgb(color)
+        return to_hex((max(0.0, r * factor), max(0.0, g * factor), max(0.0, b * factor)))
+    except Exception:
+        return color
+
+
+def format_metrics_box(
+    metrics: SizeMetrics, dist_mode: str = "both", display_unit: str = "um"
+) -> str:
     """Format the summary metrics text box overlaid on the distribution plot."""
     if metrics.count == 0:
         return "No valid particles"
 
+    u = get_unit_spec(display_unit)
+    f = float(u["from_um"])
+    tex = str(u["latex"])
+    dec = int(u["decimals"])
+
     lines = [f"$N = {metrics.count}$"]
     if metrics.excluded_border_count > 0:
         lines[0] += f" (border: {metrics.excluded_border_count})"
+    if metrics.miles_lantuejoul_applied:
+        lines[0] += " [ISO ML]"
 
     lines.append(
-        rf"$d_{{mean}} = {metrics.mean_um:.2f}\ \mu\mathrm{{m}}$  ($\sigma = {metrics.std_um:.2f}$, CV {metrics.cv_percent:.1f}%)"
+        rf"$d_{{mean}} = {metrics.mean_um * f:.{dec}f}\ {tex}$  ($\sigma = {metrics.std_um * f:.{dec}f}$, CV {metrics.cv_percent:.1f}%)"
     )
 
     if dist_mode in {"number", "both"}:
         span_n_txt = f" | Span {metrics.span_n:.2f}" if metrics.span_n is not None else ""
         lines.append(
-            rf"$D_{{n10}}/D_{{n50}}/D_{{n90}} = {metrics.dn10_um:.2f} / {metrics.dn50_um:.2f} / {metrics.dn90_um:.2f}\ \mu\mathrm{{m}}${span_n_txt}"
+            rf"$D_{{n10}}/D_{{n50}}/D_{{n90}} = {metrics.dn10_um * f:.{dec}f} / {metrics.dn50_um * f:.{dec}f} / {metrics.dn90_um * f:.{dec}f}\ {tex}${span_n_txt}"
         )
 
     if dist_mode in {"volume", "both"}:
         span_v_txt = f" | Span {metrics.span_v:.2f}" if metrics.span_v is not None else ""
         lines.append(
-            rf"$D_{{v10}}/D_{{v50}}/D_{{v90}} = {metrics.dv10_um:.2f} / {metrics.dv50_um:.2f} / {metrics.dv90_um:.2f}\ \mu\mathrm{{m}}${span_v_txt}"
+            rf"$D_{{v10}}/D_{{v50}}/D_{{v90}} = {metrics.dv10_um * f:.{dec}f} / {metrics.dv50_um * f:.{dec}f} / {metrics.dv90_um * f:.{dec}f}\ {tex}${span_v_txt}"
         )
         if metrics.d32_um is not None and metrics.d43_um is not None:
             lines.append(
-                rf"$D[3,2] = {metrics.d32_um:.2f}\ \mu\mathrm{{m}}$ | $D[4,3] = {metrics.d43_um:.2f}\ \mu\mathrm{{m}}$"
+                rf"$D[3,2] = {metrics.d32_um * f:.{dec}f}\ {tex}$ | $D[4,3] = {metrics.d43_um * f:.{dec}f}\ {tex}$"
             )
 
     return "\n".join(lines)
@@ -57,6 +76,7 @@ def draw_annotated_image(
     circle_manual_color: str = "#00e5ff",
     circle_alpha: float = 0.88,
     circle_linewidth: float = 1.5,
+    show_circles: bool = True,
     show_centers: bool = True,
     preserve_view: bool = False,
 ) -> dict[str, object]:
@@ -119,6 +139,7 @@ def draw_annotated_image(
             linewidth=lw_val,
             linestyle=linestyle,
             alpha=alpha_val,
+            visible=bool(show_circles),
         )
         ax.add_collection(coll)
         collections[key] = coll
@@ -156,15 +177,29 @@ def draw_annotated_image(
             parts.append(f"{manual_count} manual")
         title = " | ".join(parts)
 
-    ax.set_title(title, fontsize=11, fontweight="bold")
+    if title:
+        ax.set_title(title, fontsize=11, fontweight="bold")
     ax.set_xlabel("X (px)", fontsize=9)
     ax.set_ylabel("Y (px)", fontsize=9)
     ax.set_aspect("equal")
 
+    restored = False
     if prev_xlim is not None and prev_ylim is not None:
-        if 0 <= prev_xlim[0] < w and 0 < prev_xlim[1] <= w * 1.1 and 0 <= prev_ylim[1] < h:
+        if (
+            prev_xlim[0] < prev_xlim[1]
+            and prev_xlim[1] > 0
+            and prev_xlim[0] < w
+            and prev_ylim[0] > prev_ylim[1]
+            and prev_ylim[0] > 0
+            and prev_ylim[1] < h
+        ):
             ax.set_xlim(prev_xlim)
             ax.set_ylim(prev_ylim)
+            restored = True
+    if not restored:
+        # Lock exact image extent (prevents ax.plot autoscale from adding padding margins)
+        ax.set_xlim(0.0, float(w))
+        ax.set_ylim(float(h), 0.0)
 
     return {"collections": collections, "center_lines": center_lines}
 
@@ -177,8 +212,9 @@ def update_overlay_style(
     circle_alpha: float,
     circle_linewidth: float,
     show_centers: bool,
+    show_circles: bool = True,
 ) -> bool:
-    """Update circle color, opacity, linewidth, and center markers in place."""
+    """Update circle visibility, color, opacity, linewidth, and center markers in place."""
     if not artists:
         return False
     collections = artists.get("collections")
@@ -200,6 +236,7 @@ def update_overlay_style(
         coll.set_edgecolor(col)
         coll.set_linewidth(lw_val)
         coll.set_alpha(alpha_val)
+        coll.set_visible(bool(show_circles))
 
     for key, line in center_lines.items():
         col = color_map.get(key, circle_color)
@@ -218,13 +255,31 @@ def draw_distribution(
     params: DetectionParams,
     title: str | None = None,
     compact_text: bool = False,
+    roi_shape: tuple[int, int] | None = None,
 ) -> None:
     """Plot adaptive histogram (Bayesian Blocks / FD) and bounded KDE for Number and/or Volume."""
     ax.clear()
 
+    u = get_unit_spec(params.display_unit)
+    f_unit = float(u["from_um"])
+    sym = str(u["symbol"])
+
+    base_fs = max(6.0, min(24.0, float(params.plot_font_size)))
+    tick_fs = max(6.0, base_fs - 1.0)
+    legend_fs = max(6.0, base_fs - 1.5)
+    box_fs = max(6.0, base_fs - (1.5 if compact_text else 0.5))
+    title_fs = base_fs + 1.0
+
+    num_fill = str(params.plot_number_color or "#1f77b4")
+    num_edge = _darken_hex(num_fill, 0.68)
+    num_line = _darken_hex(num_fill, 0.58)
+    vol_fill = str(params.plot_volume_color or "#e65100")
+    vol_edge = _darken_hex(vol_fill, 0.75)
+    vol_line = _darken_hex(vol_fill, 0.85)
+
     active = [p for p in particles if not (params.exclude_border and p.excluded_border)]
-    diameters = np.array([p.diameter_um for p in active], dtype=np.float64)
-    diameters = diameters[np.isfinite(diameters) & (diameters > 0)]
+    valid_particles = [p for p in active if np.isfinite(p.diameter_um) and p.diameter_um > 0]
+    diameters = np.array([p.diameter_um * f_unit for p in valid_particles], dtype=np.float64)
 
     if diameters.size == 0:
         ax.text(
@@ -234,13 +289,25 @@ def draw_distribution(
             transform=ax.transAxes,
             ha="center",
             va="center",
-            fontsize=11,
+            fontsize=base_fs + 1.0,
             color="#666666",
         )
-        ax.set_xlabel("Diameter (µm)", fontsize=10)
-        ax.set_ylabel("Probability density", fontsize=10)
-        ax.set_title(title or "Particle size distribution", fontsize=11, fontweight="bold")
+        ax.set_xlabel(f"Diameter ({sym})", fontsize=base_fs)
+        ax.set_ylabel("Probability density", fontsize=base_fs)
+        ax.tick_params(labelsize=tick_fs)
+        if title is None:
+            ax.set_title("Particle size distribution", fontsize=title_fs, fontweight="bold")
+        elif title:
+            ax.set_title(title, fontsize=title_fs, fontweight="bold")
         return
+
+    w_ml = (
+        miles_lantuejoul_weights(
+            valid_particles, roi_shape, border_margin_px=params.border_margin_px
+        )
+        if (params.use_miles_lantuejoul and params.exclude_border and roi_shape is not None)
+        else None
+    )
 
     edges = compute_histogram_edges(diameters, method=params.hist_bins)
     n_bins = max(1, int(edges.size) - 1)
@@ -250,32 +317,33 @@ def draw_distribution(
         ax.hist(
             diameters,
             bins=edges,
+            weights=w_ml,
             density=True,
             histtype="stepfilled",
-            color="#1f77b4",
-            edgecolor="#144e78",
+            color=num_fill,
+            edgecolor=num_edge,
             alpha=0.35,
             label=f"Histogram (Number, {n_bins} bins)",
         )
         x_kde, y_kde = compute_bounded_kde(
             diameters,
-            weights=None,
+            weights=w_ml,
             bw=params.kde_bandwidth,
             boundary=params.kde_boundary,
         )
         if x_kde.size > 0:
-            ax.plot(x_kde, y_kde, color="#0d47a1", linewidth=2.0, label="KDE (Number)")
+            ax.plot(x_kde, y_kde, color=num_line, linewidth=2.0, label="KDE (Number)")
 
     if mode in {"volume", "both"}:
-        vol_weights = diameters ** 3
+        vol_weights = (w_ml * (diameters ** 3)) if w_ml is not None else (diameters ** 3)
         ax.hist(
             diameters,
             bins=edges,
             weights=vol_weights,
             density=True,
             histtype="stepfilled",
-            color="#e65100",
-            edgecolor="#bf360c",
+            color=vol_fill,
+            edgecolor=vol_edge,
             alpha=0.28 if mode == "both" else 0.38,
             label=f"Histogram (Volume, {n_bins} bins)",
         )
@@ -289,7 +357,7 @@ def draw_distribution(
             ax.plot(
                 xv_kde,
                 yv_kde,
-                color="#d84315",
+                color=vol_line,
                 linewidth=2.0,
                 linestyle="--" if mode == "both" else "-",
                 label="KDE (Volume)",
@@ -297,45 +365,63 @@ def draw_distribution(
 
     # Vertical reference lines for median diameters
     if mode in {"number", "both"} and metrics.dn50_um is not None:
-        ax.axvline(metrics.dn50_um, color="#0d47a1", linestyle=":", linewidth=1.2, alpha=0.8)
+        ax.axvline(metrics.dn50_um * f_unit, color=num_line, linestyle=":", linewidth=1.2, alpha=0.8)
     if mode in {"volume", "both"} and metrics.dv50_um is not None:
-        ax.axvline(metrics.dv50_um, color="#d84315", linestyle=":", linewidth=1.2, alpha=0.8)
+        ax.axvline(metrics.dv50_um * f_unit, color=vol_line, linestyle=":", linewidth=1.2, alpha=0.8)
 
-    textstr = format_metrics_box(metrics, dist_mode=mode)
-    props = dict(boxstyle="round,pad=0.45", facecolor="white", edgecolor="#cccccc", alpha=0.9)
-    ax.text(
-        0.98,
-        0.97,
-        textstr,
-        transform=ax.transAxes,
-        fontsize=8.5 if compact_text else 9.5,
-        verticalalignment="top",
-        horizontalalignment="right",
-        bbox=props,
-    )
+    metrics_loc = str(params.plot_metrics_loc or "upper right")
+    metrics_pos = {
+        "upper right": (0.98, 0.97, "right", "top"),
+        "upper left": (0.02, 0.97, "left", "top"),
+        "lower right": (0.98, 0.03, "right", "bottom"),
+        "lower left": (0.02, 0.03, "left", "bottom"),
+    }
+    if metrics_loc in metrics_pos:
+        mx, my, mha, mva = metrics_pos[metrics_loc]
+        textstr = format_metrics_box(metrics, dist_mode=mode, display_unit=params.display_unit)
+        props = dict(boxstyle="round,pad=0.45", facecolor="white", edgecolor="#cccccc", alpha=0.9)
+        ax.text(
+            mx,
+            my,
+            textstr,
+            transform=ax.transAxes,
+            fontsize=box_fs,
+            verticalalignment=mva,
+            horizontalalignment=mha,
+            bbox=props,
+        )
 
     if metrics.sample_size_warning:
+        # Avoid overlapping metrics box when placed in upper left
+        wx, wha = (0.98, "right") if metrics_loc == "upper left" else (0.02, "left")
         ax.text(
-            0.02,
+            wx,
             0.97,
             f"Warning: N={metrics.count} < {params.min_sample_warning}",
             transform=ax.transAxes,
-            fontsize=8.5,
+            fontsize=legend_fs,
             fontweight="bold",
             color="#b71c1c",
             verticalalignment="top",
-            horizontalalignment="left",
+            horizontalalignment=wha,
             bbox=dict(
                 boxstyle="round,pad=0.3", facecolor="#ffebee", edgecolor="#ef9a9a", alpha=0.9
             ),
         )
 
     ax.set_xlim(left=0.0)
-    ax.set_xlabel("Diameter (µm)", fontsize=10)
-    ax.set_ylabel("Probability density (µm⁻¹)", fontsize=10)
+    ax.set_xlabel(f"Diameter ({sym})", fontsize=base_fs)
+    ax.set_ylabel(f"Probability density ({sym}⁻¹)", fontsize=base_fs)
+    ax.tick_params(labelsize=tick_fs)
     ax.grid(True, linestyle="--", alpha=0.3)
-    ax.legend(loc="lower right", fontsize=8.5, framealpha=0.85)
-    ax.set_title(title or "Diameter distribution", fontsize=11, fontweight="bold")
+
+    legend_loc = str(params.plot_legend_loc or "lower right")
+    if legend_loc != "none":
+        ax.legend(loc=legend_loc, fontsize=legend_fs, framealpha=0.85)
+    if title is None:
+        ax.set_title("Diameter distribution", fontsize=title_fs, fontweight="bold")
+    elif title:
+        ax.set_title(title, fontsize=title_fs, fontweight="bold")
 
 
 def create_export_figures(
@@ -344,8 +430,12 @@ def create_export_figures(
     metrics: SizeMetrics,
     params: DetectionParams,
     sample_name: str,
+    roi_shape: tuple[int, int] | None = None,
 ) -> tuple[Figure | None, Figure]:
     """Create high-resolution figures for export (combined view + standalone histogram)."""
+    eff_roi = roi_shape if roi_shape is not None else (
+        (roi_rgb.shape[0], roi_rgb.shape[1]) if roi_rgb is not None else None
+    )
     fig_combined: Figure | None = None
     if roi_rgb is not None:
         fig_combined = Figure(figsize=(16, 7), dpi=150)
@@ -362,6 +452,7 @@ def create_export_figures(
             circle_manual_color=params.circle_manual_color,
             circle_alpha=params.circle_alpha,
             circle_linewidth=params.circle_linewidth,
+            show_circles=params.show_circles,
             show_centers=params.show_centers,
         )
         draw_distribution(
@@ -370,6 +461,7 @@ def create_export_figures(
             metrics,
             params,
             title=f"Distribution — {sample_name}",
+            roi_shape=eff_roi,
         )
         fig_combined.tight_layout()
 
@@ -381,6 +473,7 @@ def create_export_figures(
         metrics,
         params,
         title=f"Particle Size Distribution — {sample_name}",
+        roi_shape=eff_roi,
     )
     fig_hist.tight_layout()
     return fig_combined, fig_hist

@@ -179,12 +179,19 @@ def export_batch_result(
     }
     json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
+    roi_shapes = {
+        (r.roi_bounds[1] - r.roi_bounds[0], r.roi_bounds[3] - r.roi_bounds[2])
+        for r in batch.image_results
+    }
+    uniform_roi = next(iter(roi_shapes)) if len(roi_shapes) == 1 else None
+
     _, fig_hist = create_export_figures(
         roi_rgb=None,
         particles=batch.all_particles,
         metrics=batch.global_metrics,
         params=batch.params,
         sample_name=f"{stem} (Batch, {len(batch.image_results)} images)",
+        roi_shape=uniform_roi,
     )
     fig_hist.savefig(fig_hist_path, dpi=600, bbox_inches="tight")
 

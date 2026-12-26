@@ -4,6 +4,37 @@ All notable changes to **PySphero** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-26
+
+### Added
+- **EDCircles (a-contrario NFA) Detection Engine**: integrated OpenCV `ximgproc.createEdgeDrawing().detectEllipses()` as a 3rd detection engine with Parameter-Free mode, manual gradient/anchor thresholds, Helmholtz NFA validation, and minimum aspect ratio ($b/a$) roundness filtering. Delivers fast (~180 ms on 5 MP micrographs) and highly accurate detection on textured **SEM** spheres and partially overlapping particles.
+- **Universal Sub-Pixel Radial Edge Refinement** (`use_radial_refinement`, `radial_search_px`): optional post-detection step that samples the signed Scharr radial gradient across 36 angles and applies parabolic sub-pixel peak interpolation — correcting optical halo / Becke dark-ring radius underestimation on brightfield droplets across all engines.
+- **Watershed v2 Upgrade**:
+  - **Sauvola local thresholding** (`skimage.filters.threshold_sauvola`) for reliable segmentation under uneven lighting or SEM shading.
+  - **H-maxima prominence seed detection** (`skimage.morphology.h_maxima` on lightly smoothed EDT) to prevent over-splitting noisy spheres without needing a fixed pixel peak distance.
+  - **Taubin algebraic circle fitting** (`taubin_circle_fit`) restricted to each particle's un-occluded outer boundary arc, recovering exact sphere diameters even when touching neighbors create straight watershed cut chords.
+- **ISO 13322-1 Miles-Lantuéjoul Border-Sampling Bias Correction** (`use_miles_lantuejoul`): optional checkbox in *Stats* weighting valid spheres by $w_i = \frac{W \cdot H}{(W - d_{\text{px},i})(H - d_{\text{px},i})}$ across Number and Volume metrics ($d_{\text{mean}}$, unbiased weighted $\sigma$, $D_n$, $D_v$, $D[3,2]$, $D[4,3]$), histograms, and bounded KDEs.
+- **Live Unsupervised Detection Quality Metrics (`A`, `C`, `Q`) & Dedicated Visual QC Table**: computes radial gradient alignment $A \in [0, 1]$, edge coverage $C \in [0, 1]$, and composite quality score $Q$ on the unblurred source channel (preventing blur gaming). Displayed live (Current & Previous rows) alongside Valid Spheres ($N$) and Border Excluded counts in a dedicated compact **Detection & Quality Control table** directly beneath the micrograph in *1. Visual Analysis* (with top-aligned, title-free image and distribution canvases), in Tab 2 (*Metrics & Particles*), and in exported JSON reports.
+- **Selectable Length Unit (`nm` / `µm` / `mm`)** in Tab 1 (*Scale*): converts the active scale spinbox (`nm/px`, `µm/px`, `mm/px`), calibration presets display, 2-click scale bar calibration dialog, distribution plot axes/metrics box, summary banners, and Tab 2/3 tables seamlessly while keeping canonical JSON/CSV compatibility.
+- **Show/Hide Circles Toggle (`Circles`)** in the *Circle style* bar (instant in-place visibility toggle, independent from *Centers (+)*).
+- **Distribution Plot Styling** in Tab 4 (*Stats*): customizable base text size (`6`–`20 pt`), Number & Volume curve/histogram colors, Legend position (`Lower right` / `Upper right` / `Upper left` / `Lower left` / `Best` / `Hidden`), Metrics box position (`Upper right` / `Upper left` / `Lower right` / `Lower left` / `Hidden`), and *Reset Plot Style* button (persisted in JSON profiles and applied to exported PNG figures).
+- **Centered Filename Header** above both canvases in *1. Visual Analysis*.
+
+### Changed
+- Replaced `opencv-python>=4.9` with **`opencv-contrib-python>=4.9`** in `requirements.txt` and `pyproject.toml` to enable `cv2.ximgproc` EdgeDrawing / EDCircles (with graceful runtime fallback warning if `cv2.ximgproc` is absent).
+- Streamlined the bottom summary banner in *1. Visual Analysis* to display only current granulometry values (keeping Current vs. Previous comparison in the QC table and Tab 2).
+
+### Fixed
+- **Image canvas Home button**: fixed Matplotlib's `NavigationToolbar2QT` Home action failing to return to full-image bounds after zooming, parameter updates (`ax.clear()` + `preserve_view=True`), ROI cropping, or switching images. The toolbar now restores the exact `(0, W) × (H, 0)` ROI bounds reliably and prevents `ax.plot` center markers from introducing autoscale margins.
+- **Numeric Particle Table Sorting (Tab 2)**: replaced default string sorting on `tbl_particles` with numeric item comparison (`_NumericTableWidgetItem`) and ascending ID ordering so IDs (`1, 2, …, 10, …`), radii, diameters, and circularity sort numerically instead of lexicographically (`1, 10, 2`).
+- **Calibrate (2 clicks) / Interactive Mode Tool Overlap**: entering *Calibrate (2 clicks)* (or *Delete* / *Add*) now automatically deactivates any active Matplotlib Zoom or Pan tool while preserving the current zoomed view, so clicking the scale bar never conflicts with navigation tools.
+- **Exhaustive Numerical & Metrology Audit Fixes**:
+  - **Mirror-reflection KDE (`boundary="reflect"`)**: bandwidth is now computed on the original positive sample $d$ instead of the mirrored array $[-d, +d]$ (eliminates severe ~3× peak flattening caused by mirror-inflated variance).
+  - **Scale-invariant ISJ KDE bandwidth (`bw="ISJ"`)**: standardized input scale before calling `KDEpy`'s `improved_sheather_jones`, fixing an upstream numerical collapse when $\text{std}(x) < 10$ (affected all `log`-space and `mm`-unit ISJ KDEs).
+  - **Log-space KDE grid & `mm` unit scaling**: `log`-space KDE now builds its evaluation grid directly in log-space (preventing FFT grid wastage when `d_min - 0.25*span <= 0`), and single-value histogram padding scales proportionally instead of using a fixed `0.5` floor.
+  - **Watershed v2 Taubin fit `+0.5 px` boundary correction**: compensates for the `-0.5 px` inner-pixel-center offset of `find_boundaries(mode="inner")` (cutting radius error on synthetic disks from `~0.50 px` down to `< 0.08 px`) and caps EDT Gaussian smoothing sigma (`<= 4 px`) for large spheres.
+  - **Miles-Lantuéjoul border margin & TIFF scale limits**: `miles_lantuejoul_weights()` now accounts for `border_margin_px` via effective inner box $(W - 2m) \times (H - 2m)$, and TIFF/OME metadata scale extraction now supports `mm` units and TEM/macro scales (`0.01 nm/px` – `10 mm/px`).
+
 ## [0.2.1] - 2026-12-24
 
 ### Added

@@ -9,11 +9,12 @@ This guide walks through a complete analysis workflow in **PySphero** and docume
 3. [Tab 1 — Scale & ROI Parameters](#3-tab-1--scale--roi-parameters)
 4. [Tab 2 — Preprocessing Parameters](#4-tab-2--preprocessing-parameters)
 5. [Tab 3 — Detection & Post-Filtering Parameters](#5-tab-3--detection--post-filtering-parameters)
-   - [Hough ALT vs. Watershed: Which Should I Pick?](#hough-alt-vs-watershed-which-should-i-pick)
+   - [Hough ALT vs. EDCircles vs. Watershed v2: Which Should I Pick?](#hough-alt-vs-edcircles-vs-watershed-v2-which-should-i-pick)
    - [Shared Size Bounds](#shared-size-bounds)
    - [Circular Hough ALT Parameters](#circular-hough-alt-parameters)
-   - [Watershed Parameters](#watershed-parameters)
-   - [Post-Filtering & Artifact Rejection](#post-filtering--artifact-rejection)
+   - [EDCircles (NFA) Parameters](#edcircles-nfa-parameters)
+   - [Watershed v2 Parameters](#watershed-v2-parameters)
+   - [Post-Filtering & Sub-Pixel Refinement](#post-filtering--sub-pixel-refinement)
 6. [Tab 4 — Stats & Distribution Parameters](#6-tab-4--stats--distribution-parameters)
 7. [Interactive Tools & Circle Overlay Style](#7-interactive-tools--circle-overlay-style)
 8. [Batch Processing Workflow](#8-batch-processing-workflow)
@@ -50,15 +51,16 @@ This guide walks through a complete analysis workflow in **PySphero** and docume
 
 ## 3. Tab 1 — Scale & ROI Parameters
 
-### Spatial Calibration (`nm / pixel`)
+### Spatial Calibration (`nm` / `µm` / `mm` per pixel)
 
 | Parameter | Default | Range | Description & Guidance |
 | --- | --- | --- | --- |
+| **Scale unit** | `Micrometers (µm)` | `Nanometers (nm)`, `Micrometers (µm)`, `Millimeters (mm)` | Selects the physical length unit for the active scale, 2-click scale bar calibration, distribution axes, metrics box, and tables. Switching units converts values instantaneously without re-running detection. |
 | **Calibration preset** | `Custom` | User-defined list | Dropdown of saved microscope calibrations (OM objectives, SEM/TEM magnifications). Stored persistently in `~/.pysphero_presets.json`. |
 | **+ Save Preset / Delete** | — | — | Saves the current **Active scale** under a custom name (e.g., `SEM 1000x`, `Zeiss 20x`) or removes the selected preset. |
-| **Active scale** | `694.17 nm/px` | `0.001` – `100000.000 nm/px` | Pixel size in nanometers per pixel. Used to convert radius $r_{\text{px}}$ to diameter $d_{\mu\text{m}} = \frac{2 \cdot r_{\text{px}} \cdot \text{scale}}{1000}$. Supports high-magnification TEM down to `0.001 nm/px`. |
+| **Active scale** | `0.69417 µm/px` (`694.17 nm/px`) | Unit-dependent (down to `0.001 nm/px`) | Pixel size in the chosen unit per pixel. Used to convert radius $r_{\text{px}}$ to physical diameter. Supports high-magnification TEM (`nm`), OM/SEM (`µm`), and macro photography (`mm`). |
 | **Apply Metadata** | Auto-enabled if detected | — | Applies spatial calibration read automatically from ImageJ `ImageDescription`, OME-TIFF `PhysicalSizeX`, or non-screen-default TIFF/EXIF `XResolution` tags. |
-| **Calibrate (2 clicks)** | — | Interactive | Activates 2-point measurement on the image. Click both endpoints of a known scale bar, enter its physical length in **µm**, and PySphero computes `nm/px` automatically. |
+| **Calibrate (2 clicks)** | — | Interactive | Automatically deactivates any active Zoom/Pan tool while preserving your current zoomed view. Click both endpoints of a known scale bar, enter its physical length in the selected **Scale unit**, and PySphero computes the scale automatically. |
 
 ### ROI Cropping
 
@@ -114,14 +116,15 @@ Check **Show preprocessed image (grayscale)** at the top of the tab at any time 
 
 ## 5. Tab 3 — Detection & Post-Filtering Parameters
 
-### Hough ALT vs. Watershed: Which Should I Pick?
+### Hough ALT vs. EDCircles vs. Watershed v2: Which Should I Pick?
 
-| Criterion | Circular Hough ALT (sub-pixel) | Watershed (Otsu/Adaptive + Circularity) |
-| --- | --- | --- |
-| **Best for** | Well-defined circular outlines, isolated or slightly overlapping spheres, transparent droplets with bright rings/highlights | Touching/clustered solid spheres, high particle density, rejecting irregular/elongated aggregates |
-| **Radius precision** | Continuous sub-pixel floating-point fit from gradient orientations | Continuous equivalent-area radius $r = \sqrt{A/\pi}$ |
-| **Shape filtering** | Implicitly favors circular contours (`param2`) | Explicit **Circularity** and **Eccentricity** metrics per object |
-| **Sensitivity to lighting** | Relies on edge gradients (tolerant to moderate shading) | Relies on foreground/background intensity separation (use flat-field division or adaptive thresholding if shaded) |
+| Criterion | Circular Hough ALT (sub-pixel) | EDCircles (a-contrario NFA) | Watershed v2 (Sauvola + H-maxima + Taubin) |
+| --- | --- | --- | --- |
+| **Best for** | Brightfield optical droplets with clean rings, isolated or lightly touching spheres | **Textured SEM spheres/capsules**, powders with partial occlusion, fast zero-hassle screening | Densely packed touching solid spheres, uneven shading, explicit circularity/eccentricity rejection |
+| **Radius precision** | Sub-pixel gradient fit (pair with **Radial edge refinement** for brightfield Becke rings) | Continuous sub-pixel circle/ellipse fit directly on linked edge arcs | **Taubin algebraic circle fit** on un-occluded outer arcs (or area-equivalent $\sqrt{A/\pi}$) |
+| **Shape filtering** | Implicitly favors circular contours (`param2`) | Helmholtz **NFA** statistical validation + **Min aspect ratio ($b/a$)** | Explicit **Circularity** and **Eccentricity** metrics per segmented region |
+| **Speed (5 MP image)** | Moderate (~0.3–0.8 s) | **Very fast (~0.15–0.25 s)** | Fast (~0.2–0.5 s) |
+| **Sensitivity to lighting** | Relies on edge gradients (tolerant to moderate shading) | Relies on continuous edge chains (very robust to shading & SEM texture) | Relies on foreground/background intensity (use **Sauvola** local thresholding or flat-field division) |
 
 ### Shared Size Bounds
 
@@ -141,28 +144,47 @@ Uses OpenCV's `cv.HOUGH_GRADIENT_ALT` (Scharr gradients + normalized circularity
 | **param2 (perfection)** | `0.85` | `0.10` – `0.99` | Normalized circle perfection threshold (`1.0` = mathematically perfect circle). Values around `0.85–0.92` are very selective; lower to `0.70–0.82` to detect smaller, slightly deformed, or partially occluded spheres. |
 | **dp (accumulator)** | `1.5` | `1.0` – `4.0` | Inverse ratio of accumulator resolution to image resolution. `1.5` is OpenCV's recommended default for `HOUGH_GRADIENT_ALT` (good balance of accuracy and speed). |
 
-### Watershed Parameters
+### EDCircles (NFA) Parameters
 
-Uses intensity thresholding → morphological opening → internal hole filling (handles optical center reflections) → Euclidean distance transform → peak markers → Watershed segmentation → `regionprops` filtering.
-
-| Parameter | Default | Options / Range | Description & Guidance |
-| --- | --- | --- | --- |
-| **Thresholding** | `Automatic Otsu` | `Automatic Otsu`, `Adaptive Gaussian`, `Manual threshold` | How foreground spheres are separated from the background:<br>• **Automatic Otsu**: global bimodal threshold (fast, works great with uniform background).<br>• **Adaptive Gaussian**: local threshold per window (handles uneven lighting).<br>• **Manual threshold**: fixed grayscale cutoff (`0–255`). |
-| **Dark objects on bright background** | On | Checked / Unchecked | Check for brightfield OM / TEM (dark particles on bright background). Uncheck for bright SEM particles on a dark stub, darkfield OM, or after `White top-hat`/`Black-hat` preprocessing. |
-| **Manual threshold (0-255)** | `128` | `0` – `255` | Cutoff intensity used only when **Thresholding** is set to `Manual threshold`. |
-| **Adaptive block size** | `51 px` | `3` – `251 px` (odd) | Local neighborhood size used by `Adaptive Gaussian`. Should be larger than your typical sphere diameter. |
-| **Adaptive offset C** | `5.0` | `-50.0` – `50.0` | Constant subtracted from the local weighted mean in `Adaptive Gaussian`. Increase to make segmentation stricter; decrease (or go negative) to capture fainter spheres. |
-| **Min peak distance** | `10 px` | `1` – `200 px` | Minimum distance between distance-transform peaks used to seed watershed basins. Too small → over-splits single spheres; too large → merges touching spheres. Start around `0.8–1.2 × Min radius`. |
-| **Morphological opening** | `1 px` | `0` – `15 px` | Disk radius for binary morphological opening before distance transform. Removes tiny speckles and thin bridges between touching particles (`0` = disabled). |
-| **Min circularity** | `0.65` | `0.10` – `1.00` | Rejects non-circular shapes using $C = \frac{4\pi A}{P^2}$ (`1.0` = ideal disk). Raise to `0.75–0.85` to strictly reject fused agglomerates or irregular debris. |
-| **Max eccentricity** | `0.75` | `0.10` – `1.00` | Rejects elongated objects (`0.0` = perfect circle, `1.0` = line segment). Lower to `0.50–0.65` to reject fibers, scratches, or poorly split doublets. |
-
-### Post-Filtering & Artifact Rejection
-
-Applied identically after either Hough ALT or Watershed:
+Uses OpenCV's `cv.ximgproc.createEdgeDrawing().detectEllipses()` — links continuous edge segments into circular/elliptical arcs and validates each candidate against background noise using the *a-contrario* Helmholtz Number of False Alarms (NFA) criterion.
 
 | Parameter | Default | Range | Description & Guidance |
 | --- | --- | --- | --- |
+| **Parameter-Free mode** | Off | Checked / Unchecked | Automatically sets EdgeDrawing gradient & anchor thresholds. Convenient for clean optical images; leave **Off** on textured SEM micrographs for higher recall. |
+| **Gradient threshold** | `20` | `1` – `200` | Minimum edge gradient magnitude (active when Parameter-Free mode is Off). Lower to `10–15` for faint spheres; raise to `25–40` on noisy backgrounds. |
+| **Anchor threshold** | `4` | `0` – `100` | Anchor peak threshold controlling where edge chains start (typical: `2–8`). |
+| **Helmholtz NFA validation** | On | Checked / Unchecked | Statistically rejects accidental circular alignments caused by noise. Keep **On** unless inspecting very low-contrast edge cases. |
+| **Min aspect ratio (b/a)** | `0.78` | `0.30` – `1.00` | Minimum minor-to-major axis ratio for accepting near-circular ellipses as spheres (converted via geometric-mean radius $\sqrt{ab}$). Raise to `0.85–0.92` for strict sphericity. |
+
+### Watershed v2 Parameters
+
+Uses intensity thresholding (**Otsu / Sauvola / Adaptive / Manual**) → morphological opening → internal hole filling (handles optical center reflections) → Euclidean distance transform → **H-maxima** prominence (or fixed distance) seed markers → Watershed segmentation → `regionprops` shape filtering → optional **Taubin algebraic circle fit** on un-occluded outer arcs.
+
+| Parameter | Default | Options / Range | Description & Guidance |
+| --- | --- | --- | --- |
+| **Thresholding** | `Automatic Otsu` | `Automatic Otsu`, `Sauvola local`, `Adaptive Gaussian`, `Manual threshold` | How foreground spheres are separated from the background:<br>• **Automatic Otsu**: global bimodal threshold (fast, great with uniform background).<br>• **Sauvola local (handles shading)**: computes a local threshold from mean and standard deviation per window — excels on uneven lighting and SEM shading.<br>• **Adaptive Gaussian**: Gaussian-weighted local mean minus offset $C$.<br>• **Manual threshold**: fixed grayscale cutoff (`0–255`). |
+| **Dark objects on bright background** | On | Checked / Unchecked | Check for brightfield OM / TEM (dark particles on bright background). Uncheck for bright SEM particles on a dark stub, darkfield OM, or after `White top-hat`/`Black-hat` preprocessing. |
+| **Sauvola window** | `51 px` | `3` – `251 px` (odd) | Local neighborhood size for Sauvola thresholding. Set to roughly `2×–3×` your typical sphere diameter. |
+| **Sauvola k** | `0.15` | `0.01` – `1.00` | Sauvola sensitivity parameter $k$ (typical: `0.10–0.25`; lower captures fainter objects). |
+| **Manual threshold (0-255)** | `128` | `0` – `255` | Cutoff intensity used only when **Thresholding** is set to `Manual threshold`. |
+| **Adaptive block size** | `51 px` | `3` – `251 px` (odd) | Local neighborhood size used by `Adaptive Gaussian`. Should be larger than your typical sphere diameter. |
+| **Adaptive offset C** | `5.0` | `-50.0` – `50.0` | Constant subtracted from the local weighted mean in `Adaptive Gaussian`. Increase to make segmentation stricter; decrease (or go negative) to capture fainter spheres. |
+| **H-maxima prominence seeds** | On | Checked / Unchecked | Uses smoothed Euclidean distance transform + morphological `h_maxima` prominence instead of a fixed pixel peak distance — far less prone to over-splitting single spheres when sizes vary widely. |
+| **H-maxima prominence** | `0.25` | `0.05` – `1.50` | Relative height $h = \max(1.5, r_{\min} \times h_{\text{rel}})$. Raise (`0.30–0.45`) to merge over-split particles; lower (`0.15–0.22`) to split tightly touching clusters. |
+| **Min peak distance** | `10 px` | `1` – `200 px` | Minimum pixel distance between distance-transform peaks (used when **H-maxima** is unchecked). |
+| **Morphological opening** | `1 px` | `0` – `15 px` | Disk radius for binary morphological opening before distance transform. Removes tiny speckles and thin bridges between touching particles (`0` = disabled). |
+| **Min circularity** | `0.65` | `0.10` – `1.00` | Rejects non-circular shapes using $C = \frac{4\pi A}{P^2}$ (`1.0` = ideal disk). Raise to `0.75–0.85` to strictly reject fused agglomerates or irregular debris. |
+| **Max eccentricity** | `0.75` | `0.10` – `1.00` | Rejects elongated objects (`0.0` = perfect circle, `1.0` = line segment). Lower to `0.50–0.65` to reject fibers, scratches, or poorly split doublets. |
+| **Taubin algebraic arc fit** | On | Checked / Unchecked | Fits an exact algebraic circle (Taubin 1991) exclusively to each region's un-occluded outer boundary pixels (excluding straight watershed cut chords between touching spheres). Eliminates radius underestimation on dense clusters. |
+
+### Post-Filtering & Sub-Pixel Refinement
+
+Applied identically after Hough ALT, EDCircles, or Watershed v2:
+
+| Parameter | Default | Range | Description & Guidance |
+| --- | --- | --- | --- |
+| **Sub-pixel radial edge refinement** | Off | Checked / Unchecked | Samples the signed Scharr radial gradient along 36 directions around each detected circle and snaps its radius to the parabolic sub-pixel gradient peak. Strongly recommended for brightfield optical droplets where thick dark Becke rings cause Hough ALT to slightly underestimate true outer diameters. |
+| **Refinement window (±)** | `2.5 px` | `0.5` – `8.0 px` | Half-width of the radial search window around each initial radius (`±2.5 px` is a good default). |
 | **Exclude spheres touching image borders** | On | Checked / Unchecked | Flags and excludes spheres clipped by the ROI edges from statistical metrics (prevents stereological edge bias). Excluded spheres remain visible in dashed style (`Border` color). |
 | **Border margin** | `2 px` | `0` – `100 px` | Safety margin inside each ROI edge. Any circle whose perimeter comes within `Border margin` pixels of an edge is marked as border-excluded. |
 | **Min local contrast** | `0.0` (off) | `0.0` – `200.0` | Filters out "ghost" circles detected in empty noisy background by requiring $\|\mu_{\text{inner disk}} - \mu_{\text{outer ring}}\| \ge \text{threshold}$. Try `10`–`30` on noisy images. |
@@ -180,7 +202,20 @@ Changes in this tab **only re-render the distribution plot** (detection is not r
 | **Histogram bins** | `Bayesian Blocks` | `Bayesian Blocks`, `Freedman-Diaconis`, `Scott`, `Auto`, `Sturges` | Bin-edge strategy. **Bayesian Blocks** creates adaptive variable-width bins that match local density (great for multimodal samples, using tie-safe fine pre-grouping so it stays fast and spike-free at any sample size $N$). The active bin count is shown in the legend. |
 | **KDE bandwidth** | `Silverman` | `Silverman (unimodal)`, `ISJ (multimodal)` | Kernel density bandwidth selector. Use **Silverman** for unimodal/broad distributions and **ISJ (Improved Sheather-Jones)** for multimodal distributions (e.g., bimodal powder blends). |
 | **KDE boundary (d > 0)** | `Log-space` | `Log-space`, `Zero reflection`, `Standard` | Enforces physical positivity ($d > 0$) so the density curve never leaks into negative diameters. **Log-space** is recommended for right-skewed / log-normal particle distributions. See [METROLOGY.md](METROLOGY.md). |
+| **ISO 13322-1 Miles-Lantuéjoul border correction** | Off | Checked / Unchecked | Weights every valid sphere by $w_i = \frac{W \cdot H}{(W - d_{\text{px},i})(H - d_{\text{px},i})}$ to compensate for the higher probability that large spheres touch the ROI border and get excluded. Active when *Exclude spheres touching image borders* is On; adds `[ISO ML]` to plots and summaries. Recommended whenever maximum sphere diameter exceeds ~5% of the field of view. |
 | **Min sample warning N** | `200 obj.` | `10` – `5000 obj.` | Displays an alert badge when valid particle count $N$ is below this threshold (e.g., ISO 13322-1 recommends hundreds to thousands of particles to stabilize $D_{90}$ and $D_{v90}$). |
+
+### Distribution Plot Style
+
+Changes here update the distribution plot instantaneously (and are saved in JSON profiles and applied to 600 dpi PNG exports):
+
+| Parameter | Default | Options / Range | Description & Guidance |
+| --- | --- | --- | --- |
+| **Text size** | `10.0 pt` | `6.0` – `20.0 pt` | Scales axis labels, ticks, legend, metrics box, and warning badge consistently for screen readability or publication figures. |
+| **Curve colors (Number / Volume)** | Blue (`#1f77b4`) / Orange (`#e65100`) | Color picker | Customizes the histogram fill and KDE curve colors for the Number and Volume ($d^3$) distributions. |
+| **Legend position** | `Lower right` | `Lower right`, `Upper right`, `Upper left`, `Lower left`, `Best (auto)`, `Hidden` | Moves or hides the histogram/KDE legend so it never overlaps your distribution curve. |
+| **Metrics box** | `Upper right` | `Upper right`, `Upper left`, `Lower right`, `Lower left`, `Hidden` | Moves or hides the overlaid summary metrics box (`N`, $d_{\text{mean}}$, $D_n$, $D_v$, $D[3,2]$, $D[4,3]$). |
+| **Reset Plot Style** | — | Button | Restores default font size, colors, and box positions. |
 
 ---
 
@@ -195,12 +230,20 @@ Located at the top of **1. Visual Analysis**:
 - **Add Sphere (click+drag)**: click at the center of a missed sphere and drag outward to its boundary to add a manual sub-pixel measurement (tagged `source = manual` in CSV exports).
 - **Reset Edits**: re-runs automatic detection and clears manual additions/deletions.
 
+### Live Detection & Quality Control Table (`N`, `Border`, `A`, `C`, `Q`)
+Directly beneath the annotated micrograph in **1. Visual Analysis** (and with full descriptions in **2. Metrics & Particles**), PySphero displays a compact **Current vs. Previous** table whenever you adjust parameters:
+- **Valid Spheres (`N`) & Border Excluded**: active particle count (including manual additions) and border-clipped spheres.
+- **`A` (Radial Alignment, `0–1`)**: how accurately circle boundaries align with the true sphere edges (`> 0.75` is strong; watch it climb when enabling *Sub-pixel radial edge refinement* on brightfield droplets).
+- **`C` (Edge Coverage, `0–1`)**: fraction of each circle backed by real edges above the image noise floor (drops if background noise triggers ghost circles).
+- **`Q` (Quality Score)**: combines count and fit quality while penalizing weak detections. On the **same micrograph**, aim for higher `Q` together with high `A` and `C`.
+
 ### Circle Overlay Style (Instant In-Place Updates)
 - **Valid / Border / Manual color buttons**: open the native color picker for each sphere category.
 - **Opacity (`0.05`–`1.00`)**: slider + spinbox adjusting circle stroke transparency in real time without re-running detection or re-rendering the histogram.
 - **Linewidth (`0.3`–`8.0 pt`)**: controls circle stroke thickness.
-- **Centers (+)**: toggles center crosshair markers on or off.
-- **Default Style**: restores the default high-visibility palette (`#39ff14`, `#ff9800`, `#00e5ff`, opacity `0.88`, linewidth `1.5 pt`).
+- **Circles**: toggles sphere circle outlines on or off in place (useful to inspect the raw micrograph cleanly).
+- **Centers (+)**: toggles center crosshair markers on or off independently from circle outlines.
+- **Default Style**: restores the default high-visibility palette (`#39ff14`, `#ff9800`, `#00e5ff`, opacity `0.88`, linewidth `1.5 pt`, circles & centers visible).
 
 ---
 
@@ -222,19 +265,19 @@ Use **3. Batch Processing** when a single micrograph does not contain enough sph
 ### Recipe A — Brightfield Optical Microscopy (droplets, microspheres, emulsions)
 - **Scale**: preset or 2-click scale bar calibration; **Crop bottom** if a scale bar banner is present.
 - **Preproc.**: `Background correction = Gaussian flat-field division` (if vignetted), `Denoising = Median (3–5 px)`.
-- **Detection**: **Circular Hough ALT**, `param1 = 150–300`, `param2 = 0.80–0.88`, `minDist ≈ 1.5 × Min radius`.
-- **Post-filter**: `Exclude border = On`, `Max overlap (NMS) = 0.35`, `Min local contrast = 10–20` if noisy background causes false positives.
+- **Detection**: **Circular Hough ALT**, `param1 = 150–300`, `param2 = 0.78–0.88`, `minDist ≈ 1.5 × Min radius`.
+- **Post-filter**: enable **Sub-pixel radial edge refinement** (`±2.5 px`) to eliminate brightfield dark-ring radius underestimation, `Exclude border = On`, `Max overlap (NMS) = 0.35`, `Min local contrast = 10–20` if noisy background causes false positives.
 
-### Recipe B — SEM Metal Powders (Additive Manufacturing, bright particles on dark stub)
+### Recipe B — SEM Metal Powders & Microcapsules (bright particles on dark stub)
 - **Scale**: read from TIFF metadata or 2-click SEM scale bar; **Crop bottom** to remove the SEM info bar (`~60–140 px`).
-- **Preproc.**: `Denoising = Gaussian` or `Median (3–5 px)`, optional `CLAHE (clip = 2.0)` for low-contrast spheres.
+- **Preproc.**: `Denoising = Bilateral (kernel 7–9 px, σ color 35–45, σ space 5–7)` to smooth surface texture while preserving crisp circular boundaries; optional `CLAHE (clip = 2.0)`.
 - **Detection**:
-  - For well-dispersed powders: **Hough ALT** (`param1 = 120–250`, `param2 = 0.75–0.85`).
-  - For dense/touching powders or filtering out satellites/agglomerates: **Watershed** with `Dark objects on bright background = Off`, `Otsu` or `Adaptive Gaussian`, `Min circularity = 0.72–0.82`, `Max eccentricity = 0.60–0.70`.
-- **Stats**: enable **Volume** weighting (`Dv10/Dv50/Dv90`, `D[4,3]`) to compare directly with laser diffraction granulometry (e.g., Mastersizer).
+  - **Best overall for SEM (recommended)**: **EDCircles (NFA)** (`Parameter-Free = Off`, `Gradient threshold = 20`, `Anchor threshold = 4`, `Helmholtz NFA = On`, `Min aspect ratio = 0.78`). Very fast and recovers heavily occluded spheres missed by Hough.
+  - **Alternative for dense/touching solid powders**: **Watershed v2** with `Dark objects = Off`, `Sauvola local` thresholding (`window ≈ 2–3× diameter`, `k = 0.10–0.15`), `H-maxima = On`, `Taubin algebraic arc fit = On`, `Min circularity = 0.65–0.80`, `Max eccentricity = 0.65–0.75`.
+- **Stats**: enable **Volume** weighting (`Dv10/Dv50/Dv90`, `D[4,3]`) to compare directly with laser diffraction granulometry (e.g., Mastersizer), and toggle **ISO 13322-1 Miles-Lantuéjoul** when large spheres are appreciable relative to image width.
 
 ### Recipe C — TEM Nanoparticles (dark spheres on bright carbon film)
 - **Scale**: set **Active scale** down to `0.05–2.0 nm/px` (note: diameters are currently reported in µm; e.g., `0.025 µm = 25 nm`).
-- **Preproc.**: `Background correction = Gaussian flat-field division` or `Black-hat`, `Denoising = Gaussian (3 px)` or `None` if particles are `< 6 px` in radius.
-- **Detection**: **Watershed** (`Dark objects = On`, `Adaptive Gaussian`) or **Hough ALT** (`param2 = 0.75–0.82`).
+- **Preproc.**: `Background correction = Rolling ball (bright bg)` or `Gaussian flat-field division`, `Denoising = Bilateral (5 px)` or `None` if particles are `< 6 px` in radius.
+- **Detection**: **EDCircles (NFA)**, **Watershed v2** (`Dark objects = On`, `Sauvola local`, `Taubin fit = On`), or **Hough ALT** (`param2 = 0.75–0.82`).
 - **Stats**: inspect **Sauter mean $D[3,2]$** for surface-area-related applications (catalysis).

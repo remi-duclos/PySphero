@@ -1,5 +1,5 @@
 PySide6-Essentials>=6.7
-opencv-python>=4.9
+opencv-contrib-python>=4.9
 numpy>=1.26
 scipy>=1.12
 matplotlib>=3.8

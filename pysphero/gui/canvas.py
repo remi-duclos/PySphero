@@ -3,12 +3,31 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
 from matplotlib.patches import Circle
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+
+class _ImageNavigationToolbar(NavigationToolbar2QT):
+    """NavigationToolbar2QT whose Home button reliably restores exact full-ROI bounds."""
+
+    def __init__(
+        self,
+        canvas: FigureCanvasQTAgg,
+        parent: QWidget,
+        home_callback: Callable[[], bool] | None = None,
+    ) -> None:
+        super().__init__(canvas, parent)
+        self._home_callback = home_callback
+
+    def home(self, *args) -> None:
+        if self._home_callback is not None and self._home_callback():
+            return
+        super().home(*args)
 
 
 class InteractiveImageCanvas(QWidget):
@@ -22,10 +41,13 @@ class InteractiveImageCanvas(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.figure = Figure(figsize=(7, 6), dpi=100)
-        self.figure.subplots_adjust(left=0.10, right=0.98, top=0.92, bottom=0.10)
+        self.figure.subplots_adjust(left=0.09, right=0.98, top=0.98, bottom=0.11)
         self.ax = self.figure.add_subplot(1, 1, 1)
         self.canvas = FigureCanvasQTAgg(self.figure)
-        self.toolbar = NavigationToolbar2QT(self.canvas, self)
+        self._home_bounds: tuple[float, float, float, float] | None = None
+        self.toolbar = _ImageNavigationToolbar(
+            self.canvas, self, home_callback=self.reset_to_home
+        )
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -42,8 +64,19 @@ class InteractiveImageCanvas(QWidget):
         self.canvas.mpl_connect("motion_notify_event", self._on_motion)
         self.canvas.mpl_connect("button_release_event", self._on_release)
 
+    def deactivate_toolbar_tools(self) -> None:
+        """Turn off any active Matplotlib zoom/pan tool without altering the current view."""
+        tb_mode = getattr(self.toolbar, "mode", None)
+        mode_name = str(getattr(tb_mode, "name", tb_mode) or "").lower()
+        if "zoom" in mode_name:
+            self.toolbar.zoom()
+        elif "pan" in mode_name:
+            self.toolbar.pan()
+
     def set_mode(self, mode: str) -> None:
         self.mode = mode
+        if mode != "view":
+            self.deactivate_toolbar_tools()
         self.calib_points.clear()
         self._clear_preview()
         self._drag_center = None
@@ -116,6 +149,25 @@ class InteractiveImageCanvas(QWidget):
                 self.add_particle_requested.emit(cx, cy, r)
         self.canvas.draw_idle()
 
+    def set_home_bounds(self, width: int, height: int, reset_history: bool = False) -> None:
+        """Record exact full-ROI limits (0, W, H, 0) for the toolbar Home button."""
+        self._home_bounds = (0.0, float(width), float(height), 0.0)
+        if reset_history:
+            self.toolbar.update()
+            self.toolbar.push_current()
+
+    def reset_to_home(self) -> bool:
+        """Restore exact full-ROI view and reset navigation history."""
+        if self._home_bounds is None:
+            return False
+        x0, x1, y0, y1 = self._home_bounds
+        self.ax.set_xlim(x0, x1)
+        self.ax.set_ylim(y0, y1)
+        self.toolbar.update()
+        self.toolbar.push_current()
+        self.canvas.draw_idle()
+        return True
+
     def refresh(self) -> None:
         self.canvas.draw_idle()
 
@@ -123,10 +175,10 @@ class InteractiveImageCanvas(QWidget):
 class PlotCanvas(QWidget):
     """Embedded Matplotlib canvas for particle size distribution plots."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, top_margin: float = 0.92) -> None:
         super().__init__(parent)
         self.figure = Figure(figsize=(7, 6), dpi=100)
-        self.figure.subplots_adjust(left=0.10, right=0.98, top=0.92, bottom=0.10)
+        self.figure.subplots_adjust(left=0.11, right=0.98, top=top_margin, bottom=0.11)
         self.ax = self.figure.add_subplot(1, 1, 1)
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.toolbar = NavigationToolbar2QT(self.canvas, self)
@@ -136,6 +188,10 @@ class PlotCanvas(QWidget):
         layout.setSpacing(2)
         layout.addWidget(self.toolbar)
         layout.addWidget(self.canvas, stretch=1)
+
+    def reset_nav_history(self) -> None:
+        """Reset Matplotlib navigation stack after redrawing the distribution plot."""
+        self.toolbar.update()
 
     def refresh(self) -> None:
         self.canvas.draw_idle()

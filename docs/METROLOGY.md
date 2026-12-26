@@ -4,12 +4,18 @@ This document details the exact mathematical definitions used in **PySphero** (`
 
 ---
 
-## 1. Sub-Pixel Diameter Conversion
+## 1. Sub-Pixel Diameter Conversion & Refinement
 
-Both detection engines preserve continuous floating-point radii $r_i$ (in pixels) without integer truncation:
+All three detection engines preserve continuous floating-point radii $r_i$ (in pixels) without integer truncation:
 - **Circular Hough ALT**: directly uses the floating-point radii returned by `cv.HOUGH_GRADIENT_ALT`.
-- **Watershed**: computes the area-equivalent circle radius from region pixel area $A_i$:
-  $$r_i = \sqrt{\frac{A_i}{\pi}}$$
+- **EDCircles (NFA)**: uses the continuous circle radius $r$ (or area-equivalent geometric mean $r = \sqrt{a b}$ for near-circular ellipses satisfying $b/a \ge \text{min\_aspect\_ratio}$) fitted to linked edge arcs validated by Helmholtz NFA.
+- **Watershed v2**:
+  - When **Taubin algebraic arc fit** is enabled, extracts the un-occluded outer boundary pixels of each segmented region (adjacent to true background, excluding straight inter-particle watershed cut chords) and fits a non-iterative algebraic Taubin circle $(x_c, y_c, r_i)$.
+  - Otherwise (or if the visible outer arc is too short), falls back to the area-equivalent circle radius from region pixel area $A_i$:
+    $$r_i = \sqrt{\frac{A_i}{\pi}}$$
+- **Optional Sub-Pixel Radial Edge Refinement**: for any engine, evaluates the signed Scharr radial gradient profile
+  $$g_r(\Delta r) = \left|\frac{1}{M} \sum_{k=1}^{M} \left(G_x(\mathbf{p}_k) \cos \theta_k + G_y(\mathbf{p}_k) \sin \theta_k\right)\right|$$
+  across $M = 36$ angles over $\Delta r \in [-\Delta_{\max}, +\Delta_{\max}]$ and refines the peak radius via 3-point parabolic sub-pixel interpolation.
 
 With spatial scale $s$ (in $\text{nm/px}$), each sphere's physical diameter in micrometers is:
 $$d_i = \frac{2 \, r_i \, s}{1000} \quad [\mu\text{m}]$$
@@ -59,11 +65,24 @@ Because spherical volume scales as $V_i = \frac{\pi}{6} d_i^3 \propto d_i^3$, vo
 
 ---
 
-## 5. Border-Effect Exclusion
+## 5. Border-Effect Exclusion & ISO 13322-1 Miles-Lantuéjoul Correction
 
 Spheres partially clipped by the ROI boundary have underestimated apparent areas or incomplete arcs. By default (`exclude_border = True`), any particle satisfying
 $$x_i - r_i \le m \quad \text{or} \quad y_i - r_i \le m \quad \text{or} \quad x_i + r_i \ge W - m \quad \text{or} \quad y_i + r_i \ge H - m$$
 (for ROI size $W \times H$ and margin $m$) is flagged as `excluded_border = True`, drawn in dashed style on the image, and omitted from all statistical metrics.
+
+### Miles-Lantuéjoul Edge-Sampling Bias Correction (ISO 13322-1)
+Excluding border-touching particles introduces a geometric sampling bias: a sphere of pixel diameter $d_{\text{px},i} = 2 r_i$ must have its center inside the reduced interior box $(W - d_{\text{px},i}) \times (H - d_{\text{px},i})$ to remain fully inside the ROI, so larger spheres are excluded more frequently than smaller ones.
+
+When **ISO 13322-1 Miles-Lantuéjoul border correction** (`use_miles_lantuejoul = True` with `exclude_border = True`) is enabled, PySphero assigns each valid particle its exact Horvitz-Thompson inverse-probability weight over the effective interior box $W_{\text{in}} = W - 2m$, $H_{\text{in}} = H - 2m$:
+$$w_i^{\text{ML}} = \frac{W_{\text{in}} \cdot H_{\text{in}}}{\max\!\left(1, \, W_{\text{in}} - d_{\text{px},i}\right) \cdot \max\!\left(1, \, H_{\text{in}} - d_{\text{px},i}\right)}$$
+
+With normalized weights $\tilde{w}_i = w_i^{\text{ML}} / \sum_{j=1}^{N} w_j^{\text{ML}}$:
+- **Number-weighted mean & unbiased weighted standard deviation**:
+  $$d_{\text{mean}} = \sum_{i=1}^{N} \tilde{w}_i d_i, \qquad \sigma = \sqrt{\frac{\sum_{i=1}^{N} \tilde{w}_i (d_i - d_{\text{mean}})^2}{1 - \sum_{i=1}^{N} \tilde{w}_i^2}}$$
+- **Number percentiles ($D_{n10}, D_{n50}, D_{n90}$), histograms, and Number KDE**: weighted by $w_i^{\text{ML}}$.
+- **Volume-weighted percentiles ($D_{v10}, D_{v50}, D_{v90}$), histograms, Volume KDE, and moment means**: weighted by $w_i^{\text{ML}} \, d_i^3$, with
+  $$D[3,2] = \frac{\sum_{i=1}^{N} w_i^{\text{ML}} d_i^3}{\sum_{i=1}^{N} w_i^{\text{ML}} d_i^2}, \qquad D[4,3] = \frac{\sum_{i=1}^{N} w_i^{\text{ML}} d_i^4}{\sum_{i=1}^{N} w_i^{\text{ML}} d_i^3}$$
 
 ---
 
@@ -86,6 +105,22 @@ Standard Gaussian KDE assigns non-zero probability density to physically impossi
 
 ---
 
-## 7. Sample-Size Statistical Guidance
+## 7. Unsupervised Detection Quality Metrics (`A`, `C`, `Q`)
+
+To provide objective feedback while manually tuning preprocessing or detection parameters on a micrograph, PySphero computes three physics-based quality indicators on the **source channel** evaluated at a fixed Gaussian-derivative scale ($\sigma_g = 1.0\text{ px}$), independent of user denoising/sharpening (so heavy blurring cannot artificially inflate scores while raw SEM shot noise does not distort gradients):
+
+- **Radial Alignment ($A \in [0, 1]$)**: measures how consistently image gradients along each detected circle perimeter point radially inward or outward across $M = 36$ angles:
+  $$A_i = \left|\frac{1}{M} \sum_{k=1}^{M} \frac{\mathbf{g}(\mathbf{p}_{i,k}) \cdot \hat{\mathbf{u}}_k}{\|\mathbf{g}(\mathbf{p}_{i,k})\| + \varepsilon}\right|$$
+  Higher $A$ indicates better center placement and radius accuracy on the true sphere boundary.
+- **Edge Coverage ($C \in [0, 1]$)**: fraction of the perimeter supported by real gradient magnitudes above the propagated noise floor $\tau_{\text{edge}} = \max\!\left(4.0, \, 2.0\,\hat{\sigma}_{\text{sm}}\right)$, where $\hat{\sigma}_{\text{sm}} = \max\!\left(1.0, \, \hat{\sigma}_{\text{raw}} / (2\sqrt{\pi}\,\sigma_g)\right)$ propagates the raw Laplacian-MAD noise estimate to the $\sigma_g = 1.0\text{ px}$ scale:
+  $$C_i = \frac{1}{M} \sum_{k=1}^{M} \mathbf{1}\!\left(\|\mathbf{g}(\mathbf{p}_{i,k})\| \ge \tau_{\text{edge}}\right)$$
+  Lower $C$ flags false-positive "ghost" circles drawn in noisy empty background.
+- **Composite Quality Score ($Q$)**: combines per-sphere quality $q_i = A_i \, C_i \, \tanh(\text{SNR}_i / 3)$ across all valid detections, rewarding well-supported spheres ($q_i \ge 0.25$) while penalizing weak false alarms ($q_i < 0.25$):
+  $$Q = \sum_{q_i \ge 0.25} q_i \;-\; 1.5 \sum_{q_i < 0.25} (0.25 - q_i)$$
+  When comparing parameter sets or engines on the **same image**, higher $Q$ indicates more true, accurately fitted spheres without introducing background false positives.
+
+---
+
+## 8. Sample-Size Statistical Guidance
 
 Following common granulometry practice (e.g., ISO 13322-1 for static image analysis), upper quantiles ($D_{n90}$ and especially volume-weighted $D_{v90}$, where a single large outlier carries $d^3$ weight) require sufficiently large counts to stabilize. PySphero displays a non-blocking warning whenever $N < N_{\min}$ (default `200`) and encourages aggregating multiple micrographs via **Batch Processing**.

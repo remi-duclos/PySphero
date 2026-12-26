@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 
 def get_asset_path(filename: str) -> Path:

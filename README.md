@@ -5,7 +5,7 @@
 <h1 align="center">PySphero</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.2.1-blue.svg" alt="Version" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.3.0-blue.svg" alt="Version" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.10%2B-3776ab.svg" alt="Python" /></a>
   <a href="requirements.txt"><img src="https://img.shields.io/badge/GUI-PySide6%20(Qt6)-41cd52.svg" alt="GUI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT" /></a>
@@ -49,15 +49,18 @@ Built with Python, OpenCV, scikit-image, Astropy, KDEpy, and PySide6, PySphero c
 
 ## Key Features
 
-- **Dual Detection Engines**:
-  - **Circular Hough ALT (`cv.HOUGH_GRADIENT_ALT`)** with full sub-pixel floating-point radii.
-  - **Distance-Transform Watershed (`scikit-image`)** with Otsu / Adaptive / Manual thresholding, internal reflection hole-filling, touching-sphere splitting, and **circularity / eccentricity** filtering.
+- **Three Complementary Detection Engines**:
+  - **Circular Hough ALT (`cv.HOUGH_GRADIENT_ALT`)**: sub-pixel floating-point circle detection, ideal for brightfield optical droplets and well-defined circular outlines.
+  - **EDCircles (`cv.ximgproc` EdgeDrawing + Helmholtz NFA)**: ultra-fast, parameter-light *a-contrario* arc-based detector that excels on textured **SEM** capsules/powders and overlapping spheres.
+  - **Watershed v2 (`scikit-image`)**: Otsu / **Sauvola** local / Adaptive / Manual thresholding, **H-maxima** prominence seed markers, internal reflection hole-filling, **Taubin algebraic circle fitting** on un-occluded outer arcs (eliminates diameter underestimation on touching spheres), and circularity/eccentricity filtering.
+- **Universal Sub-Pixel Radial Edge Refinement**: snaps detected radii to the sub-pixel outward radial gradient peak across 36 angles, eliminating brightfield optical halo / Becke-ring underestimation.
 - **Rich Preprocessing & Artifact Rejection**: color channel selection (`Gray`/`R`/`G`/`B`/`HSV`), grayscale inversion, background correction (Gaussian flat-field, ImageJ-style Rolling Ball bright/dark, top-hat/black-hat), percentile contrast stretching & Gamma, CLAHE, denoising (Median, Gaussian, edge-preserving Bilateral), Unsharp Mask sharpening, border-effect exclusion, local contrast filtering, and geometric overlap NMS.
 - **Complete Granulometry Metrology**:
   - **Number-weighted**: $N$, $d_{\text{mean}}$, $\sigma$ (`ddof=1`), CV %, $D_{n10}$, $D_{n50}$, $D_{n90}$, $\text{Span}_n$.
   - **Volume-weighted ($d^3$)**: $D_{v10}$, $D_{v50}$, $D_{v90}$, $\text{Span}_v$, Sauter $D[3,2]$, De Brouckere $D[4,3]$.
-  - **Adaptive Histograms & Positive-Support KDE ($d > 0$)**: Bayesian Blocks / Freedman-Diaconis + log-space or zero-reflected KDE (Silverman / ISJ) + sample-size warning ($N < 200$).
-- **Fluid Interactive UI**: background `QThread` detection, vectorized `PatchCollection` overlays, live in-place circle styling (**color**, **opacity**, **linewidth**, **centers**), 2-click scale bar calibration, click-to-delete false positives, and click-and-drag manual sphere addition.
+  - **ISO 13322-1 Miles-Lantuéjoul Border Correction**: optional inverse-probability weighting $w_i = W H / ((W - d_i)(H - d_i))$ eliminating frame-edge sampling bias against large spheres across both Number and Volume metrics, histograms, and KDEs.
+  - **Adaptive Histograms & Positive-Support KDE ($d > 0$)**: Bayesian Blocks / Freedman-Diaconis / Scott + log-space or zero-reflected KDE (Silverman / ISJ) + sample-size warning ($N < 200$).
+- **Fluid Interactive UI & Live Quality Feedback**: background `QThread` detection, vectorized `PatchCollection` overlays, live in-place circle styling (**color**, **opacity**, **linewidth**, **centers**), live unsupervised detection quality metrics (**`A`** radial alignment, **`C`** edge coverage, **`Q`** composite score with previous-run comparison), 2-click scale bar calibration, click-to-delete false positives, and click-and-drag manual sphere addition.
 - **Batch Mode & Reproducible Exports**: aggregate statistics across folders of micrographs and export raw CSVs, per-image summaries, full JSON reports (including all exact parameters), and 600 dpi PNG figures.
 
 ---
@@ -125,8 +128,8 @@ PySphero/
 │   ├── assets/                     # Application logo PNG & multi-size Windows ICO
 │   ├── models.py                   # JSON-serializable dataclasses
 │   ├── image_io.py                 # RGB loading (Unicode-safe), TIFF/EXIF scale, ROI crop
-│   ├── detection.py                # Preprocessing, Hough ALT, Watershed, NMS, border filter
-│   ├── metrology.py                # Number & Volume metrics, Bayesian Blocks, bounded KDE
+│   ├── detection.py                # Preprocessing, Hough ALT, EDCircles NFA, Watershed v2, radial refine
+│   ├── metrology.py                # Number/Volume metrics, ISO Miles-Lantuéjoul, Bayesian Blocks, KDE
 │   ├── plotting.py                 # Vectorized Matplotlib overlays & distribution plots
 │   ├── export.py                   # CSV, JSON reports, and 600 dpi PNG export
 │   ├── presets.py                  # Persistent calibration presets (OM/SEM/TEM)

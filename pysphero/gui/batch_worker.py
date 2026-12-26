@@ -111,11 +111,37 @@ class BatchWorker(QThread):
                 except Exception as exc:
                     errors.append((str(img_path), str(exc)))
 
+            roi_shapes = {
+                (r.roi_bounds[1] - r.roi_bounds[0], r.roi_bounds[3] - r.roi_bounds[2])
+                for r in image_results
+            }
+            uniform_roi = next(iter(roi_shapes)) if len(roi_shapes) == 1 else None
+
             global_metrics = compute_metrics(
                 particles=all_particles,
                 exclude_border=self.params.exclude_border,
                 min_sample_warning=self.params.min_sample_warning,
+                use_miles_lantuejoul=self.params.use_miles_lantuejoul,
+                roi_shape=uniform_roi,
+                border_margin_px=self.params.border_margin_px,
             )
+
+            # Aggregate per-image quality metrics (count-weighted mean for A & C, sum for Q)
+            q_items = [
+                (r.metrics.count, r.metrics.quality_alignment, r.metrics.quality_coverage, r.metrics.quality_score)
+                for r in image_results
+                if r.metrics.count > 0 and r.metrics.quality_score is not None
+            ]
+            if q_items:
+                total_q_n = sum(n for n, _, _, _ in q_items)
+                if total_q_n > 0:
+                    global_metrics.quality_alignment = (
+                        sum(n * a for n, a, _, _ in q_items if a is not None) / total_q_n
+                    )
+                    global_metrics.quality_coverage = (
+                        sum(n * c for n, _, c, _ in q_items if c is not None) / total_q_n
+                    )
+                global_metrics.quality_score = sum(q for _, _, _, q in q_items if q is not None)
 
             batch = BatchAnalysisResult(
                 folder_path=self.folder_path,
