@@ -41,7 +41,7 @@ Clicking **Export Batch…** creates four files in the selected output folder (w
 | `diameter_um` | float | Physical sphere diameter (µm). |
 | `circularity` | float / empty | $4\pi A / P^2$ for Watershed v2, aspect ratio $b/a$ for EDCircles, `1.0` for manual additions (empty for Hough ALT). |
 | `eccentricity` | float / empty | Region/ellipse eccentricity (populated by Watershed v2, EDCircles, and manual additions). |
-| `contrast` | float / empty | Local intensity contrast $\|\mu_{\text{inner}} - \mu_{\text{ring}}\|$ when computed. |
+| `contrast` | float / empty | Local intensity contrast $\lvert\mu_{\text{inner}} - \mu_{\text{ring}}\rvert$ when computed. |
 | `excluded_border` | `0` or `1` | `1` if the sphere touches the ROI border (excluded from stats when `exclude_border=True`). |
 | `source` | string | `auto` (detector) or `manual` (user-added via click+drag). |
 

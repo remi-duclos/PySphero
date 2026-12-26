@@ -6,6 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
+from ..autotune import run_autotune
 from ..detection import analyze_image_array, analyze_image_file
 from ..metrology import compute_metrics
 from ..models import BatchAnalysisResult, DetectedParticle, DetectionParams, ImageAnalysisResult
@@ -152,5 +153,48 @@ class BatchWorker(QThread):
                 errors=errors,
             )
             self.finished_batch.emit(batch)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class AutoTuneWorker(QThread):
+    """Run 3-tier Auto-Tune optimization in the background without freezing the GUI."""
+
+    progress = Signal(int, int, str, float, float)  # done, total, stage_msg, elapsed_s, eta_s
+    finished_autotune = Signal(object)  # AutoTuneResult
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        roi_rgb,
+        base_params: DetectionParams,
+        mode: str = "thorough",
+        scope: str = "all",
+        keep_radius_bounds: bool = False,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.roi_rgb = roi_rgb.copy()
+        self.base_params = DetectionParams.from_dict(base_params.to_dict())
+        self.mode = mode
+        self.scope = scope
+        self.keep_radius_bounds = keep_radius_bounds
+        self._cancel_requested = False
+
+    def request_cancel(self) -> None:
+        self._cancel_requested = True
+
+    def run(self) -> None:
+        try:
+            result = run_autotune(
+                roi_rgb=self.roi_rgb,
+                base_params=self.base_params,
+                mode=self.mode,
+                scope=self.scope,
+                keep_radius_bounds=self.keep_radius_bounds,
+                progress_cb=lambda d, t, m, el, eta: self.progress.emit(d, t, m, el, eta),
+                cancel_check=lambda: self._cancel_requested,
+            )
+            self.finished_autotune.emit(result)
         except Exception as exc:
             self.failed.emit(str(exc))

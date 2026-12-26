@@ -4,6 +4,22 @@ All notable changes to **PySphero** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-26
+
+### Added
+- **3-Tier Parallel Auto-Tune Engine (`pysphero/autotune.py`)**:
+  - Accessible from the top toolbar (**Auto-Tune…**), running asynchronously in `AutoTuneWorker(QThread)` with live progress, dynamic resolution-aware ETA, and instant **Cancel**.
+  - **Image Physics Diagnostics**: automatically estimates Laplacian-MAD noise floor, illumination shading, foreground polarity (dark vs. bright spheres), and characteristic sphere radius range `[min_r, max_r]` via a scale-free EDCircles probe (with EDT fallback). Never modifies spatial scale calibration, ROI crop, or stats/style preferences.
+  - **Three Optimization Levels**:
+    - **Fast**: image diagnostics + curated top presets per engine + radial refinement check.
+    - **Thorough (Recommended)**: 6 preprocessing profiles (`Median 3`, `Gaussian 5`, `Bilateral`, `Flat-field`, `Rolling Ball`, `CLAHE`, with multi-resolution Phase 1 screening on images `> 1.8 MP`) + full-resolution coordinate ascent across expanded engine ranges (`hough_dp=1.0..2.0`, `param2=0.62..0.91`, `ed_grad=8..48`, Watershed `H-maxima` + `peak_local_max`) and instant cached post-filter sweeps (`aspect ratio`, decoupled `circularity`/`eccentricity`, `radial refinement`, `min_contrast`, `NMS overlap`).
+    - **Complete**: 9 preprocessing profiles (adds `Top-hat / Black-hat`, `Percentile Contrast Stretch`, `Unsharp Mask`) + parallel 2D coupled-pair grids + competitive-engine pruning (`≥ 75%` of leader) + **Phase 3 Preprocessing Fine-Tuning** (`Background` + radius, `Gamma`, `Stretch 1–99% / 2–98%`, `CLAHE 1.5/2.5/4.0`, `Denoising` `None/Med/Gauss/Bilat`, `Unsharp` + core re-tuning) + **Phase 4 Local Fine-Zoom & Radius-Bounds Guard** (`±½-step` zoom around the winning continuous parameters plus bimodal radius-bound check).
+  - **Flexible Scope & Constraints**: optimize across **All engines** or **Current engine only**, and optionally **Keep current Min/Max radius bounds**.
+  - **Non-Modal Engine Podium Dialog (`AutoTuneResultDialog`)**: displays diagnostics and ranks the best configuration per engine (`N`, `A`, `C`, `Q`). Click any row to live-preview that engine directly on the main window while zooming/panning freely, or click **Restore Previous Parameters** for 1-click undo.
+- **Automatic Context-Sensitive Control Disabling**: inactive conditional sub-parameters (and their labels) are automatically greyed out across *Preproc.*, *Detection*, and *Stats* tabs when their parent toggle/mode is off (`Background radius`, `Low/High percentile`, `CLAHE clip/tile`, `Kernel size`, `Bilateral σ`, `Unsharp radius/amount`, `EDCircles gradient/anchor`, `Watershed Sauvola/Manual/Adaptive/H-maxima/Min peak distance`, `Refinement window`, `Border margin`, and `ISO 13322-1 Miles-Lantuéjoul`).
+- **Dedicated `parameters/` Directory for Saved JSON Profiles**: **Save Parameters JSON…** now defaults to `<project>/parameters/` (pre-filling `<image_name>_parameters.json` while letting the user pick any filename) and **Load Parameters JSON…** opens directly inside `parameters/`.
+- **Compact Scrollbar-Free *Stats* Sidebar Tab**: sidebar comboboxes now adapt cleanly to the column width without triggering horizontal scrollbars.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added

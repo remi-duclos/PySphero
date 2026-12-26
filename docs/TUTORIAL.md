@@ -41,10 +41,11 @@ This guide walks through a complete analysis workflow in **PySphero** and docume
 | --- | --- |
 | **Open Image…** | `Ctrl+O` — Opens `.bmp`, `.png`, `.tif`, `.tiff`, `.jpg`, `.jpeg` (including 16-bit microscopy TIFFs and Unicode paths). |
 | **◀ Previous / Next ▶** | Steps directly to the previous or next image in the same folder using current parameters. |
-| **Load Parameters JSON…** | Loads a saved parameter profile — also accepts any previously exported `*_report.json` or `*_batch_report.json` file. |
-| **Save Parameters JSON…** | Saves all current scale, ROI, preprocessing, detection, metrology, and circle style parameters to a JSON file for reproducible lab protocols. |
+| **Load Parameters JSON…** | Opens directly in the `parameters/` folder to load a saved parameter profile — also accepts any previously exported `*_report.json` or `*_batch_report.json` file. |
+| **Save Parameters JSON…** | Saves all current scale, ROI, preprocessing, detection, metrology, and circle style parameters to a user-named JSON file inside `parameters/` for reproducible lab protocols. |
 | **Auto-recompute** | When checked, automatically re-runs analysis in a background thread (`260 ms` debounce) whenever a parameter changes. Uncheck on very large images if you prefer to adjust several fields before clicking **Analyze Now**. |
 | **Analyze Now** | Immediately triggers detection with the current parameters. |
+| **Auto-Tune…** | Opens the 3-tier physics-guided Auto-Tune wizard (**Fast / Thorough / Complete**) to automatically optimize preprocessing, detection engine, and parameters using objective `A`, `C`, `Q` quality scoring. |
 | **Export Results (CSV + JSON + PNG)** | Exports raw particle data, a full JSON report, a combined annotated figure, and a 600 dpi distribution figure. See [EXPORT_FORMAT.md](EXPORT_FORMAT.md). |
 
 ---
@@ -115,6 +116,18 @@ Check **Show preprocessed image (grayscale)** at the top of the tab at any time 
 ---
 
 ## 5. Tab 3 — Detection & Post-Filtering Parameters
+
+### Automated Parameter Tuning (Auto-Tune)
+
+Click **Auto-Tune…** in the top toolbar to let PySphero automatically diagnose your micrograph (noise floor, shading, polarity, and sphere radius range) and optimize preprocessing, engine selection, and parameters via `A`, `C`, and `Q` evaluated on the fixed source channel. Spatial scale, ROI crop, and Stats/Style settings are never modified.
+
+| Level | Strategy | Best For |
+| --- | --- | --- |
+| **Fast** | Physics diagnostics + top targeted presets per engine + radial refinement check | Instant first pass on clean images |
+| **Thorough (Recommended)** | 6 preprocessings (`Median 3`, `Gaussian 5`, `Bilateral`, `Flat-field`, `Rolling Ball`, `CLAHE`, multi-res Phase 1 on `> 1.8 MP`) + full-res ascent over all engine params (incl. `dp=1.0`, `peak_local_max`) & instant shape/contrast/NMS sweeps | Daily OM / SEM / TEM analysis |
+| **Complete** | 9 preprocessings (adds `Top-hat / Black-hat`, `Stretch`, `Unsharp`) + 2D coupled grids + competitive-engine preprocessing fine-tuning + **Phase 4 `±½-step` local fine-zoom & radius-bounds guard** | Difficult low-contrast / textured micrographs or batch protocol setup |
+
+Before launching, you can restrict Auto-Tune to **Current engine only** or check **Keep my current Min/Max radius bounds**. When complete, a non-modal **Engine Podium** dialog lists the best configuration per engine (`N`, `A`, `C`, `Q`) so you can click any row for instant live preview or click **Restore Previous Parameters** to undo in one click.
 
 ### Hough ALT vs. EDCircles vs. Watershed v2: Which Should I Pick?
 
@@ -187,7 +200,7 @@ Applied identically after Hough ALT, EDCircles, or Watershed v2:
 | **Refinement window (±)** | `2.5 px` | `0.5` – `8.0 px` | Half-width of the radial search window around each initial radius (`±2.5 px` is a good default). |
 | **Exclude spheres touching image borders** | On | Checked / Unchecked | Flags and excludes spheres clipped by the ROI edges from statistical metrics (prevents stereological edge bias). Excluded spheres remain visible in dashed style (`Border` color). |
 | **Border margin** | `2 px` | `0` – `100 px` | Safety margin inside each ROI edge. Any circle whose perimeter comes within `Border margin` pixels of an edge is marked as border-excluded. |
-| **Min local contrast** | `0.0` (off) | `0.0` – `200.0` | Filters out "ghost" circles detected in empty noisy background by requiring $\|\mu_{\text{inner disk}} - \mu_{\text{outer ring}}\| \ge \text{threshold}$. Try `10`–`30` on noisy images. |
+| **Min local contrast** | `0.0` (off) | `0.0` – `200.0` | Filters out "ghost" circles detected in empty noisy background by requiring $\lvert\mu_{\text{inner disk}} - \mu_{\text{outer ring}}\rvert \ge \text{threshold}$. Try `10`–`30` on noisy images. |
 | **Max overlap (NMS)** | `0.35` | `0.05` – `1.00` | Geometric non-maximum suppression based on intersection area divided by the smaller circle's area. Eliminates concentric false circles and duplicate detections (`1.0` = disabled). |
 
 ---

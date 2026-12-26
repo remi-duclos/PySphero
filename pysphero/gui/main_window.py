@@ -27,8 +27,10 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QProgressBar,
+    QProgressDialog,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
@@ -42,7 +44,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import __version__, get_asset_path
+from .. import __version__, get_asset_path, get_parameters_dir
+from ..autotune import AutoTuneResult, run_autotune
 from ..detection import (
     _extract_channel,
     analyze_image_array,
@@ -50,7 +53,12 @@ from ..detection import (
     is_touching_border,
 )
 from ..export import export_batch_result, export_single_result
-from ..image_io import extract_scale_from_metadata, list_images_in_folder, load_image_rgb
+from ..image_io import (
+    crop_image,
+    extract_scale_from_metadata,
+    list_images_in_folder,
+    load_image_rgb,
+)
 from ..metrology import compute_metrics
 from ..models import (
     BatchAnalysisResult,
@@ -63,7 +71,8 @@ from ..models import (
 )
 from ..plotting import draw_annotated_image, draw_distribution, update_overlay_style
 from ..presets import load_presets, save_presets
-from .batch_worker import BatchWorker, SingleImageWorker
+from .autotune_dialog import AutoTuneConfigDialog, AutoTuneResultDialog
+from .batch_worker import AutoTuneWorker, BatchWorker, SingleImageWorker
 from .canvas import InteractiveImageCanvas, PlotCanvas
 
 STYLESHEET = """
@@ -124,6 +133,20 @@ QPushButton#exportBtn {
 QPushButton#exportBtn:hover {
     background-color: #1b5e20;
 }
+QPushButton#autotuneBtn {
+    background-color: #00796b;
+    color: #ffffff;
+    border: 1px solid #004d40;
+    font-weight: bold;
+}
+QPushButton#autotuneBtn:hover {
+    background-color: #00695c;
+}
+QPushButton#autotuneBtn:disabled {
+    background-color: #b0bec5;
+    border-color: #90a4ae;
+    color: #eceff1;
+}
 QLabel#warningBanner {
     background-color: #fff3e0;
     border: 1px solid #ffb74d;
@@ -149,6 +172,14 @@ QTableWidget {
     background-color: #ffffff;
     gridline-color: #e6ebf0;
     alternate-background-color: #f8fafc;
+}
+QLabel:disabled, QCheckBox:disabled {
+    color: #9aa7b4;
+}
+QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
+    color: #9aa7b4;
+    background-color: #f1f4f8;
+    border: 1px solid #dfe5ec;
 }
 """
 
@@ -249,6 +280,12 @@ class MainWindow(QMainWindow):
         self._analysis_req_id: int = 0
         self._pending_reanalysis: bool = False
 
+        # Auto-Tune state
+        self._autotune_worker: AutoTuneWorker | None = None
+        self._autotune_progress: QProgressDialog | None = None
+        self._autotune_result_dlg: AutoTuneResultDialog | None = None
+        self._pre_autotune_params: DetectionParams | None = None
+
         # Batch state
         self._batch_folder: Path | None = None
         self._batch_files: list[Path] = []
@@ -322,6 +359,15 @@ class MainWindow(QMainWindow):
         self.btn_run.clicked.connect(self.run_analysis)
         tb.addWidget(self.btn_run)
 
+        self.btn_autotune = QPushButton("Auto-Tune…")
+        self.btn_autotune.setObjectName("autotuneBtn")
+        self.btn_autotune.setEnabled(False)
+        self.btn_autotune.setToolTip(
+            "Automatically optimize preprocessing, engine, and detection parameters (Fast / Thorough / Complete)."
+        )
+        self.btn_autotune.clicked.connect(self.open_autotune_dialog)
+        tb.addWidget(self.btn_autotune)
+
         self.btn_export = QPushButton("Export Results (CSV + JSON + PNG)")
         self.btn_export.setObjectName("exportBtn")
         self.btn_export.setEnabled(False)
@@ -353,6 +399,7 @@ class MainWindow(QMainWindow):
         main_splitter.setSizes([415, 1065])
         main_splitter.setStretchFactor(0, 0)
         main_splitter.setStretchFactor(1, 1)
+        self._refresh_conditional_controls()
 
     def _build_left_sidebar(self) -> QWidget:
         container = QWidget(self)
@@ -378,9 +425,17 @@ class MainWindow(QMainWindow):
         return container
 
     def _wrap_scroll(self, widget: QWidget) -> QScrollArea:
+        # Prevent long QComboBox items from stretching sidebar panels wider than the column
+        for cmb in widget.findChildren(QComboBox):
+            cmb.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            cmb.setMinimumContentsLength(8)
+            cmb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(widget)
         return scroll
 
@@ -507,7 +562,7 @@ class MainWindow(QMainWindow):
         self.cmb_bg.addItem("Rolling ball (dark background — SEM/darkfield)", "rolling_ball_dark")
         self.cmb_bg.addItem("White top-hat (bright particles)", "tophat")
         self.cmb_bg.addItem("Black-hat (dark particles)", "blackhat")
-        self.cmb_bg.currentIndexChanged.connect(self._schedule_recompute)
+        self.cmb_bg.currentIndexChanged.connect(self._on_conditional_param_changed)
         fb.addRow("Background:", self.cmb_bg)
 
         self.spn_bg_radius = self._make_int_spin(5, 301, 51, " px", step=2)
@@ -523,7 +578,7 @@ class MainWindow(QMainWindow):
         self.chk_stretch.setToolTip(
             "Linearly stretches intensities between low and high percentiles (great for low-contrast or 16-bit images)."
         )
-        self.chk_stretch.stateChanged.connect(self._schedule_recompute)
+        self.chk_stretch.stateChanged.connect(self._on_conditional_param_changed)
         fc.addRow(self.chk_stretch)
 
         self.spn_stretch_lo = QDoubleSpinBox()
@@ -554,7 +609,7 @@ class MainWindow(QMainWindow):
         fc.addRow("Gamma (γ):", self.spn_gamma)
 
         self.chk_clahe = QCheckBox("Enable CLAHE (local adaptive contrast)")
-        self.chk_clahe.stateChanged.connect(self._schedule_recompute)
+        self.chk_clahe.stateChanged.connect(self._on_conditional_param_changed)
         fc.addRow(self.chk_clahe)
 
         self.spn_clahe_clip = QDoubleSpinBox()
@@ -577,7 +632,7 @@ class MainWindow(QMainWindow):
         self.cmb_blur.addItem("Gaussian", "gaussian")
         self.cmb_blur.addItem("Bilateral (edge-preserving, SEM/TEM)", "bilateral")
         self.cmb_blur.addItem("None (tiny particles)", "none")
-        self.cmb_blur.currentIndexChanged.connect(self._schedule_recompute)
+        self.cmb_blur.currentIndexChanged.connect(self._on_conditional_param_changed)
         fd.addRow("Denoising filter:", self.cmb_blur)
 
         self.spn_blur_k = self._make_int_spin(3, 31, 5, " px", step=2)
@@ -603,7 +658,7 @@ class MainWindow(QMainWindow):
 
         self.chk_unsharp = QCheckBox("Enable Unsharp Mask (sharpen edges)")
         self.chk_unsharp.setToolTip("Boosts edge sharpness for slightly out-of-focus spheres.")
-        self.chk_unsharp.stateChanged.connect(self._schedule_recompute)
+        self.chk_unsharp.stateChanged.connect(self._on_conditional_param_changed)
         fd.addRow(self.chk_unsharp)
 
         self.spn_unsharp_r = QDoubleSpinBox()
@@ -753,7 +808,7 @@ class MainWindow(QMainWindow):
         self.cmb_ws_thresh.addItem("Sauvola local (handles shading)", "sauvola")
         self.cmb_ws_thresh.addItem("Adaptive Gaussian", "adaptive")
         self.cmb_ws_thresh.addItem("Manual threshold", "manual")
-        self.cmb_ws_thresh.currentIndexChanged.connect(self._schedule_recompute)
+        self.cmb_ws_thresh.currentIndexChanged.connect(self._on_conditional_param_changed)
         fw.addRow("Thresholding:", self.cmb_ws_thresh)
 
         self.chk_ws_dark = QCheckBox("Dark objects on bright background")
@@ -795,7 +850,7 @@ class MainWindow(QMainWindow):
         self.chk_ws_hmax.setToolTip(
             "Uses smoothed EDT + H-maxima prominence instead of fixed pixel peak distance."
         )
-        self.chk_ws_hmax.stateChanged.connect(self._schedule_recompute)
+        self.chk_ws_hmax.stateChanged.connect(self._on_conditional_param_changed)
         fw.addRow(self.chk_ws_hmax)
 
         self.spn_ws_hrel = QDoubleSpinBox()
@@ -854,7 +909,7 @@ class MainWindow(QMainWindow):
         self.chk_radial_ref.setToolTip(
             "Snaps each detected radius to the sub-pixel outward radial gradient peak (recommended for brightfield OM droplets with dark halo/Becke rings)."
         )
-        self.chk_radial_ref.stateChanged.connect(self._schedule_recompute)
+        self.chk_radial_ref.stateChanged.connect(self._on_conditional_param_changed)
         fp.addRow(self.chk_radial_ref)
 
         self.spn_radial_search = QDoubleSpinBox()
@@ -869,7 +924,7 @@ class MainWindow(QMainWindow):
 
         self.chk_exclude_border = QCheckBox("Exclude spheres touching image borders")
         self.chk_exclude_border.setChecked(True)
-        self.chk_exclude_border.stateChanged.connect(self._schedule_recompute)
+        self.chk_exclude_border.stateChanged.connect(self._on_conditional_param_changed)
         fp.addRow(self.chk_exclude_border)
 
         self.spn_border_margin = self._make_int_spin(0, 100, 2, " px")
@@ -905,8 +960,9 @@ class MainWindow(QMainWindow):
         w = QWidget()
         vbox = QVBoxLayout(w)
 
-        grp_met = QGroupBox("Distribution & Kernel Density Estimation (KDE)")
+        grp_met = QGroupBox("Distribution & KDE")
         fm = QFormLayout(grp_met)
+        fm.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self.cmb_dist_mode = QComboBox()
         self.cmb_dist_mode.addItem("Number + Volume (overlaid)", "both")
@@ -926,21 +982,23 @@ class MainWindow(QMainWindow):
 
         self.cmb_bw = QComboBox()
         self.cmb_bw.addItem("Silverman (unimodal)", "silverman")
-        self.cmb_bw.addItem("ISJ — Improved Sheather-Jones (multimodal)", "ISJ")
+        self.cmb_bw.addItem("ISJ — Sheather-Jones (multimodal)", "ISJ")
         self.cmb_bw.currentIndexChanged.connect(self._redraw_distribution_only)
         fm.addRow("KDE bandwidth:", self.cmb_bw)
 
         self.cmb_kde_bound = QComboBox()
-        self.cmb_kde_bound.addItem("Log-space (strict d > 0, recommended)", "log")
+        self.cmb_kde_bound.addItem("Log-space (d > 0, rec.)", "log")
         self.cmb_kde_bound.addItem("Zero reflection (d ≥ 0)", "reflect")
         self.cmb_kde_bound.addItem("Standard (unbounded)", "none")
         self.cmb_kde_bound.currentIndexChanged.connect(self._redraw_distribution_only)
-        fm.addRow("KDE boundary (d > 0):", self.cmb_kde_bound)
+        fm.addRow("KDE boundary:", self.cmb_kde_bound)
 
-        self.chk_miles_lantuejoul = QCheckBox("ISO 13322-1 Miles-Lantuéjoul border correction")
+        self.chk_miles_lantuejoul = QCheckBox("ISO 13322-1 Miles-Lantuéjoul")
         self.chk_miles_lantuejoul.setChecked(False)
         self.chk_miles_lantuejoul.setToolTip(
-            "Weights each valid sphere by W·H / ((W - d)(H - d)) to correct border-exclusion sampling bias against large spheres (active when border exclusion is enabled)."
+            "ISO 13322-1 Miles-Lantuéjoul border correction: weights each valid sphere by "
+            "W·H / ((W - d)(H - d)) to correct border-exclusion sampling bias against large spheres "
+            "(active when border exclusion is enabled)."
         )
         self.chk_miles_lantuejoul.stateChanged.connect(self._redraw_distribution_only)
         fm.addRow(self.chk_miles_lantuejoul)
@@ -953,13 +1011,14 @@ class MainWindow(QMainWindow):
             "Display a statistical warning when particle count N falls below this threshold."
         )
         self.spn_min_sample.valueChanged.connect(self._redraw_distribution_only)
-        fm.addRow("Min sample warning N:", self.spn_min_sample)
+        fm.addRow("Min sample N:", self.spn_min_sample)
 
         vbox.addWidget(grp_met)
 
         # Distribution plot visual styling (font size, curve colors, legend & metrics box placement)
         grp_pstyle = QGroupBox("Distribution Plot Style")
         fps = QFormLayout(grp_pstyle)
+        fps.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self.spn_plot_font = QDoubleSpinBox()
         self.spn_plot_font.setRange(6.0, 20.0)
@@ -1512,8 +1571,6 @@ class MainWindow(QMainWindow):
             self.chk_ed_pf.setChecked(p.ed_pf_mode)
             self.spn_ed_grad.setValue(p.ed_gradient_threshold)
             self.spn_ed_anchor.setValue(p.ed_anchor_threshold)
-            self.spn_ed_grad.setEnabled(not p.ed_pf_mode)
-            self.spn_ed_anchor.setEnabled(not p.ed_pf_mode)
             self.chk_ed_nfa.setChecked(p.ed_nfa_validation)
             self.spn_ed_aspect.setValue(p.ed_min_aspect_ratio)
             self._set_combo_data(self.cmb_ws_thresh, p.ws_threshold_method)
@@ -1561,6 +1618,7 @@ class MainWindow(QMainWindow):
             self.spn_circle_lw.setValue(float(p.circle_linewidth))
             self.chk_show_circles.setChecked(bool(p.show_circles))
             self.chk_show_centers.setChecked(bool(p.show_centers))
+            self._refresh_conditional_controls()
         finally:
             self._suppress_signals = False
         self.run_analysis()
@@ -1666,6 +1724,7 @@ class MainWindow(QMainWindow):
             self.chk_unsharp.setChecked(False)
             self.spn_unsharp_r.setValue(2.0)
             self.spn_unsharp_amt.setValue(1.0)
+            self._refresh_conditional_controls()
         finally:
             self._suppress_signals = False
         self.run_analysis()
@@ -1716,6 +1775,7 @@ class MainWindow(QMainWindow):
         self.lbl_current_file.setText(f"{path.name}  ({w}×{h} px)")
         self.lbl_visual_filename.setText(path.name)
         self.btn_export.setEnabled(True)
+        self.btn_autotune.setEnabled(True)
         self.run_analysis()
 
     def _step_sibling(self, delta: int) -> None:
@@ -1733,11 +1793,70 @@ class MainWindow(QMainWindow):
         self.detector_stack.setCurrentIndex(det_idx)
         self._schedule_recompute()
 
-    def _on_ed_pf_toggled(self) -> None:
-        pf = bool(self.chk_ed_pf.isChecked())
-        self.spn_ed_grad.setEnabled(not pf)
-        self.spn_ed_anchor.setEnabled(not pf)
+    @staticmethod
+    def _set_field_enabled(widget: QWidget, enabled: bool) -> None:
+        """Enable/disable a control along with its QFormLayout label (if any)."""
+        widget.setEnabled(enabled)
+        parent = widget.parentWidget()
+        if parent is not None and isinstance(parent.layout(), QFormLayout):
+            lbl = parent.layout().labelForField(widget)
+            if lbl is not None:
+                lbl.setEnabled(enabled)
+
+    def _refresh_conditional_controls(self) -> None:
+        """Automatically grey out conditional sub-parameters whose parent feature is inactive."""
+        # Tab 2: Preprocessing
+        bg_active = str(self.cmb_bg.currentData() or "none") != "none"
+        self._set_field_enabled(self.spn_bg_radius, bg_active)
+
+        stretch_active = bool(self.chk_stretch.isChecked())
+        self._set_field_enabled(self.spn_stretch_lo, stretch_active)
+        self._set_field_enabled(self.spn_stretch_hi, stretch_active)
+
+        clahe_active = bool(self.chk_clahe.isChecked())
+        self._set_field_enabled(self.spn_clahe_clip, clahe_active)
+        self._set_field_enabled(self.spn_clahe_tile, clahe_active)
+
+        blur_method = str(self.cmb_blur.currentData() or "none")
+        self._set_field_enabled(self.spn_blur_k, blur_method != "none")
+        bilat_active = blur_method == "bilateral"
+        self._set_field_enabled(self.spn_bilat_color, bilat_active)
+        self._set_field_enabled(self.spn_bilat_space, bilat_active)
+
+        unsharp_active = bool(self.chk_unsharp.isChecked())
+        self._set_field_enabled(self.spn_unsharp_r, unsharp_active)
+        self._set_field_enabled(self.spn_unsharp_amt, unsharp_active)
+
+        # Tab 3: Detection (EDCircles & Watershed v2)
+        ed_manual = not bool(self.chk_ed_pf.isChecked())
+        self._set_field_enabled(self.spn_ed_grad, ed_manual)
+        self._set_field_enabled(self.spn_ed_anchor, ed_manual)
+
+        ws_method = str(self.cmb_ws_thresh.currentData() or "otsu")
+        self._set_field_enabled(self.spn_ws_sauvola_win, ws_method == "sauvola")
+        self._set_field_enabled(self.spn_ws_sauvola_k, ws_method == "sauvola")
+        self._set_field_enabled(self.spn_ws_manual, ws_method == "manual")
+        self._set_field_enabled(self.spn_ws_block, ws_method == "adaptive")
+        self._set_field_enabled(self.spn_ws_c, ws_method == "adaptive")
+
+        ws_hmax = bool(self.chk_ws_hmax.isChecked())
+        self._set_field_enabled(self.spn_ws_hrel, ws_hmax)
+        self._set_field_enabled(self.spn_ws_mindist, not ws_hmax)
+
+        # Tab 3: Post-filtering & Tab 4: Miles-Lantuéjoul border correction
+        radial_active = bool(self.chk_radial_ref.isChecked())
+        self._set_field_enabled(self.spn_radial_search, radial_active)
+
+        border_active = bool(self.chk_exclude_border.isChecked())
+        self._set_field_enabled(self.spn_border_margin, border_active)
+        self._set_field_enabled(self.chk_miles_lantuejoul, border_active)
+
+    def _on_conditional_param_changed(self) -> None:
+        self._refresh_conditional_controls()
         self._schedule_recompute()
+
+    def _on_ed_pf_toggled(self) -> None:
+        self._on_conditional_param_changed()
 
     def _schedule_recompute(self) -> None:
         if self._suppress_signals or self._image_rgb is None:
@@ -2368,29 +2487,192 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(status_msg)
 
     # ------------------------------------------------------------------
+    # Auto-Tune (Fast / Thorough / Complete)
+    # ------------------------------------------------------------------
+
+    def open_autotune_dialog(self) -> None:
+        if self._image_rgb is None:
+            return
+        params = self.collect_params()
+        roi_rgb, _, _ = crop_image(self._image_rgb, params)
+        dlg = AutoTuneConfigDialog(
+            roi_shape=(roi_rgb.shape[0], roi_rgb.shape[1]),
+            current_detector=params.detector,
+            current_min_r=params.min_radius_px,
+            current_max_r=params.max_radius_px,
+            parent=self,
+        )
+        if dlg.exec() == AutoTuneConfigDialog.DialogCode.Accepted:
+            mode, scope, keep_r = dlg.selected_options()
+            self.start_autotune(mode=mode, scope=scope, keep_radius_bounds=keep_r)
+
+    def start_autotune(
+        self,
+        mode: str = "thorough",
+        scope: str = "all",
+        keep_radius_bounds: bool = False,
+        sync: bool | None = None,
+    ) -> AutoTuneResult | None:
+        if self._image_rgb is None:
+            return None
+        if self._autotune_worker is not None and self._autotune_worker.isRunning():
+            return None
+
+        self._pre_autotune_params = self.collect_params()
+        roi_rgb, _, _ = crop_image(self._image_rgb, self._pre_autotune_params)
+
+        run_sync = (
+            bool(sync)
+            if sync is not None
+            else (os.environ.get("QT_QPA_PLATFORM") == "offscreen")
+        )
+        if run_sync:
+            res = run_autotune(
+                roi_rgb=roi_rgb,
+                base_params=self._pre_autotune_params,
+                mode=mode,
+                scope=scope,
+                keep_radius_bounds=keep_radius_bounds,
+            )
+            if res.winner is not None:
+                self.apply_params(res.winner.params)
+            return res
+
+        self.btn_autotune.setEnabled(False)
+        self.btn_run.setEnabled(False)
+        self.statusBar().showMessage(f"Auto-Tune ({mode}) running…")
+
+        progress = QProgressDialog("Initializing Auto-Tune…", "Cancel", 0, 100, self)
+        progress.setWindowTitle(f"PySphero Auto-Tune ({mode.capitalize()})")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumWidth(420)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setValue(0)
+        self._autotune_progress = progress
+
+        worker = AutoTuneWorker(
+            roi_rgb=roi_rgb,
+            base_params=self._pre_autotune_params,
+            mode=mode,
+            scope=scope,
+            keep_radius_bounds=keep_radius_bounds,
+            parent=self,
+        )
+        progress.canceled.connect(worker.request_cancel)
+        worker.progress.connect(self._on_autotune_progress)
+        worker.finished_autotune.connect(self._on_autotune_finished)
+        worker.failed.connect(self._on_autotune_failed)
+        self._autotune_worker = worker
+        worker.start()
+        return None
+
+    def _on_autotune_progress(
+        self, done: int, total: int, msg: str, elapsed_s: float, eta_s: float
+    ) -> None:
+        if self._autotune_progress is None:
+            return
+        safe_total = max(1, total)
+        self._autotune_progress.setMaximum(safe_total)
+        self._autotune_progress.setValue(min(done, safe_total))
+        eta_txt = ""
+        if eta_s > 0.5 and done < safe_total:
+            if eta_s >= 60.0:
+                mins, secs = divmod(int(round(eta_s)), 60)
+                eta_txt = f"  •  ~{mins}m {secs:02d}s remaining"
+            else:
+                eta_txt = f"  •  ~{eta_s:.0f} s remaining"
+        self._autotune_progress.setLabelText(
+            f"{msg}\nStep {done}/{safe_total}  •  Elapsed: {elapsed_s:.1f} s{eta_txt}"
+        )
+
+    def _finish_autotune_ui(self) -> None:
+        if self._autotune_progress is not None:
+            self._autotune_progress.close()
+            self._autotune_progress.deleteLater()
+            self._autotune_progress = None
+        has_img = self._image_rgb is not None
+        self.btn_autotune.setEnabled(has_img)
+        self.btn_run.setEnabled(True)
+
+    def _on_autotune_failed(self, err: str) -> None:
+        self._finish_autotune_ui()
+        QMessageBox.warning(self, "Auto-Tune Error", f"Auto-Tune failed:\n{err}")
+        self.statusBar().showMessage("Auto-Tune failed.")
+
+    def _on_autotune_finished(self, result: AutoTuneResult) -> None:
+        self._finish_autotune_ui()
+        if result.winner is None:
+            if result.canceled:
+                self.statusBar().showMessage("Auto-Tune canceled.")
+                return
+            QMessageBox.information(
+                self,
+                "Auto-Tune",
+                "Auto-Tune could not find a clean sphere detection on this image.\n"
+                "Try checking your ROI crop, color channel, or manual Min/Max radius bounds.",
+            )
+            self.statusBar().showMessage("Auto-Tune: no valid spheres found.")
+            return
+
+        w = result.winner
+        self.apply_params(w.params)
+        self.statusBar().showMessage(
+            f"Auto-Tune ({result.mode}): {w.label} — N={w.count}, "
+            f"A={w.alignment_a:.2f}, C={w.coverage_c:.2f}, Q={w.quality_q:.1f} ({result.elapsed_s:.1f} s)."
+        )
+
+        # Non-modal podium dialog so user can zoom/pan the image while comparing engines live
+        if self._autotune_result_dlg is not None:
+            self._autotune_result_dlg.close()
+        self._autotune_result_dlg = AutoTuneResultDialog(
+            result=result,
+            on_preview_candidate=self.apply_params,
+            on_restore_previous=self._restore_pre_autotune_params,
+            parent=self,
+        )
+        self._autotune_result_dlg.show()
+
+    def _restore_pre_autotune_params(self) -> None:
+        if self._pre_autotune_params is not None:
+            self.apply_params(self._pre_autotune_params)
+            self.statusBar().showMessage("Restored parameters from before Auto-Tune.")
+
+    # ------------------------------------------------------------------
     # Save / Load JSON Parameters & Single-Image Export
     # ------------------------------------------------------------------
 
     def save_params_json_dialog(self) -> None:
+        params_dir = get_parameters_dir()
+        default_name = (
+            f"{self._image_path.stem}_parameters.json"
+            if self._image_path is not None
+            else "analysis_parameters.json"
+        )
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Save Analysis Parameters",
-            str(Path.home() / "analysis_parameters.json"),
+            str(params_dir / default_name),
             "JSON Files (*.json)",
         )
         if not path:
             return
+        out_path = Path(path)
+        if out_path.suffix.lower() != ".json":
+            out_path = out_path.with_suffix(".json")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         params = self.collect_params()
-        Path(path).write_text(
+        out_path.write_text(
             json.dumps(params.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8"
         )
-        self.statusBar().showMessage(f"Saved parameters to: {path}")
+        self.statusBar().showMessage(f"Saved parameters to: {out_path}")
 
     def load_params_json_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Load Parameters JSON",
-            str(Path.home()),
+            str(get_parameters_dir()),
             "JSON Files (*.json)",
         )
         if not path:
@@ -2629,3 +2911,15 @@ class MainWindow(QMainWindow):
             self._show_export_success(Path(out_dir), paths)
         except Exception as exc:
             QMessageBox.critical(self, "Batch Export Error", f"Export failed:\n{exc}")
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        """Cleanly cancel and wait for any running background workers before exiting."""
+        if self._autotune_worker is not None and self._autotune_worker.isRunning():
+            self._autotune_worker.request_cancel()
+            self._autotune_worker.wait(3000)
+        if self._batch_worker is not None and self._batch_worker.isRunning():
+            self._batch_worker.request_cancel()
+            self._batch_worker.wait(3000)
+        if self._analysis_worker is not None and self._analysis_worker.isRunning():
+            self._analysis_worker.wait(2000)
+        super().closeEvent(event)
