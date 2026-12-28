@@ -5,7 +5,7 @@
 <h1 align="center">PySphero</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.4.0-blue.svg" alt="Version" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.5.0-blue.svg" alt="Version" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.10%2B-3776ab.svg" alt="Python" /></a>
   <a href="requirements.txt"><img src="https://img.shields.io/badge/GUI-PySide6%20(Qt6)-41cd52.svg" alt="GUI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT" /></a>
@@ -49,13 +49,13 @@ Built with Python, OpenCV, scikit-image, Astropy, KDEpy, and PySide6, PySphero c
 
 ## Key Features
 
-- **Three Complementary Detection Engines + 3-Tier Parallel Auto-Tune**:
+- **Three Complementary Detection Engines + Unified Physics-Guided Auto-Tune**:
   - **Circular Hough ALT (`cv.HOUGH_GRADIENT_ALT`)**: sub-pixel floating-point circle detection, ideal for brightfield optical droplets and well-defined circular outlines.
   - **EDCircles (`cv.ximgproc` EdgeDrawing + Helmholtz NFA)**: ultra-fast, parameter-light *a-contrario* arc-based detector that excels on textured **SEM** capsules/powders and overlapping spheres.
-  - **Watershed v2 (`scikit-image`)**: Otsu / **Sauvola** local / Adaptive / Manual thresholding, **H-maxima** prominence seed markers, internal reflection hole-filling, **Taubin algebraic circle fitting** on un-occluded outer arcs (eliminates diameter underestimation on touching spheres), and circularity/eccentricity filtering.
-  - **Physics-Guided Auto-Tune (`Fast` / `Thorough` / `Complete`)**: automatically diagnoses image noise, shading, polarity, and sphere radius scale, runs a parallelized multi-core tournament across preprocessing & engines scored objectively via `A`, `C`, and `Q`, and presents a live clickable engine podium with 1-click undo.
-- **Universal Sub-Pixel Radial Edge Refinement**: snaps detected radii to the sub-pixel outward radial gradient peak across 36 angles, eliminating brightfield optical halo / Becke-ring underestimation.
-- **Rich Preprocessing & Artifact Rejection**: color channel selection (`Gray`/`R`/`G`/`B`/`HSV`), grayscale inversion, background correction (Gaussian flat-field, ImageJ-style Rolling Ball bright/dark, top-hat/black-hat), percentile contrast stretching & Gamma, CLAHE, denoising (Median, Gaussian, edge-preserving Bilateral), Unsharp Mask sharpening, border-effect exclusion, local contrast filtering, and geometric overlap NMS.
+  - **Watershed v2 (`scikit-image`)**: Otsu / **Sauvola** local / Adaptive / Manual thresholding, **H-maxima** prominence seed markers, internal reflection hole-filling, **Taubin algebraic circle fitting** on un-occluded outer arcs with RMS circularity rejection (eliminates diameter underestimation on touching spheres and rejects unsplit aggregates), and circularity/eccentricity filtering.
+  - **Unified Physics-Guided Auto-Tune**: strictly stateless 3-stage optimizer (**Stratified Sobol Global Exploration** across coupled preprocessing & engine parameters $\rightarrow$ **Full-Resolution Coupled Refinement** with 2D grids & bidirectional radius bounds $\rightarrow$ **Continuous Local Polish**), maximizing the exact same unified `A`/`C`/`Q` quality score displayed in Tab 1, with a non-modal clickable Engine Podium and 1-click undo.
+- **Universal Sub-Pixel Radial Edge Refinement**: snaps detected radii to the true interior sub-pixel outer-boundary radial gradient peak across 36 angles, with automatic outer-boundary polarity disambiguation (prevents inner Becke-ring snapping on defocused brightfield droplets and avoids boundary-wall pileups).
+- **Rich Preprocessing & Artifact Rejection**: color channel selection (`Gray`/`R`/`G`/`B`/`HSV`), grayscale inversion, background correction (Gaussian flat-field, ImageJ-style Rolling Ball bright/dark, top-hat/black-hat), percentile contrast stretching & Gamma, CLAHE, denoising (Median, Gaussian, edge-preserving Bilateral), Unsharp Mask sharpening, border-effect exclusion, unified vectorized local contrast filtering, and `cKDTree`-accelerated geometric overlap NMS.
 - **Complete Granulometry Metrology**:
   - **Number-weighted**: $N$, $d_{\text{mean}}$, $\sigma$ (`ddof=1`), CV %, $D_{n10}$, $D_{n50}$, $D_{n90}$, $\text{Span}_n$.
   - **Volume-weighted ($d^3$)**: $D_{v10}$, $D_{v50}$, $D_{v90}$, $\text{Span}_v$, Sauter $D[3,2]$, De Brouckere $D[4,3]$.
@@ -129,8 +129,10 @@ PySphero/
 │   ├── assets/                     # Application logo PNG & multi-size Windows ICO
 │   ├── models.py                   # JSON-serializable dataclasses
 │   ├── image_io.py                 # RGB loading (Unicode-safe), TIFF/EXIF scale, ROI crop
-│   ├── detection.py                # Preprocessing, Hough ALT, EDCircles NFA, Watershed v2, radial refine
-│   ├── autotune.py                 # Parallel 3-tier Auto-Tune (Fast / Thorough / Complete)
+│   ├── detection.py                # Preprocessing, Hough ALT, EDCircles NFA, Watershed v2, radial refine, cKDTree NMS
+│   ├── quality.py                  # Unified bilinear physics-based quality scoring (A, C, U, Q) & batch contrast
+│   ├── autotune_spaces.py          # Stateless diagnostics, Sobol sampling, full-kernel scaling & search spaces
+│   ├── autotune.py                 # Unified 3-stage parallel Auto-Tune optimizer (Sobol -> Refine -> Polish)
 │   ├── metrology.py                # Number/Volume metrics, ISO Miles-Lantuéjoul, Bayesian Blocks, KDE
 │   ├── plotting.py                 # Vectorized Matplotlib overlays & distribution plots
 │   ├── export.py                   # CSV, JSON reports, and 600 dpi PNG export
@@ -138,6 +140,7 @@ PySphero/
 │   └── gui/
 │       ├── main_window.py          # Main PySide6 desktop window
 │       ├── autotune_dialog.py      # Auto-Tune configuration & live engine podium dialogs
+│       ├── batch_export_dialog.py  # Selectable aggregated & per-image batch export dialog
 │       ├── canvas.py               # Interactive Matplotlib canvases
 │       └── batch_worker.py         # Background QThread workers
 ├── examples/

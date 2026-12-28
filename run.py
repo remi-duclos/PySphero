@@ -5,41 +5,33 @@ from __future__ import annotations
 import ctypes
 import sys
 
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication
-
-from pysphero import get_asset_path
-from pysphero.gui.main_window import MainWindow
-
 
 def _configure_windows_taskbar_id() -> None:
-    """Ensure Windows displays PySphero's custom icon in the taskbar instead of pythonw.exe's."""
+    """Set explicit Windows AppUserModelID BEFORE Qt initializes so Windows shows PySphero's icon."""
     if sys.platform == "win32":
         try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                "remi-duclos.pysphero.desktop"
-            )
+            fn = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID
+            fn.argtypes = [ctypes.c_wchar_p]
+            fn.restype = ctypes.c_long
+            fn("remi-duclos.pysphero.desktop")
         except Exception:
             pass
 
 
-def _load_app_icon() -> QIcon:
-    ico = get_asset_path("pysphero.ico")
-    if ico.exists():
-        return QIcon(str(ico))
-    png = get_asset_path("pysphero_logo.png")
-    if png.exists():
-        return QIcon(str(png))
-    return QIcon()
+# Must be called before importing PySide6/Qt so Windows attaches the AppUserModelID cleanly
+_configure_windows_taskbar_id()
+
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from pysphero.gui.main_window import MainWindow, load_app_icon  # noqa: E402
 
 
 def main() -> int:
-    _configure_windows_taskbar_id()
     app = QApplication(sys.argv)
     app.setApplicationName("PySphero")
     app.setStyle("Fusion")
 
-    icon = _load_app_icon()
+    icon = load_app_icon()
     if not icon.isNull():
         app.setWindowIcon(icon)
 

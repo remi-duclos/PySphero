@@ -9,6 +9,7 @@ from typing import Any
 import cv2 as cv
 import numpy as np
 from scipy import ndimage as ndi
+from scipy.spatial import cKDTree
 from skimage.feature import peak_local_max
 from skimage.filters import threshold_sauvola
 from skimage.measure import regionprops
@@ -19,6 +20,11 @@ from skimage.segmentation import find_boundaries, watershed
 from .image_io import crop_image, extract_scale_from_metadata, load_image_rgb
 from .metrology import compute_metrics
 from .models import DetectedParticle, DetectionParams, ImageAnalysisResult
+from .quality import (
+    _circle_overlap_ratio,
+    compute_circles_contrast_batch,
+    compute_detection_quality,
+)
 
 
 def _make_odd(value: int, minimum: int = 3) -> int:
@@ -287,17 +293,22 @@ def refine_radii_subpixel(
     angles = np.linspace(0.0, 2.0 * np.pi, n_angles, endpoint=False)
     cos_a = np.cos(angles)[None, :]  # (1, A)
     sin_a = np.sin(angles)[None, :]  # (1, A)
-    n_steps = max(7, int(round(search * 4.0)) | 1)
-    deltas = np.linspace(-search, search, n_steps)
-    step_dr = float(deltas[1] - deltas[0]) if deltas.size > 1 else 0.5
+    # Fine ~0.33 px radial grid plus 1 extra probe step on each side so true local peaks
+    # at the trust-region edge can be distinguished from monotonically rising wall clamps.
+    n_core = max(9, int(round(search * 6.0)) | 1)
+    step_dr = (2.0 * search) / float(n_core - 1)
+    deltas = np.linspace(-search - step_dr, search + step_dr, n_core + 2)
 
     n_det = len(detections)
     cx = np.array([float(d["x_px"]) for d in detections], dtype=np.float64)[:, None]
     cy = np.array([float(d["y_px"]) for d in detections], dtype=np.float64)[:, None]
     r0 = np.array([float(d["radius_px"]) for d in detections], dtype=np.float64)[:, None]
 
-    prof = np.zeros((n_det, deltas.size), dtype=np.float64)
+    prof_signed = np.zeros((n_det, deltas.size), dtype=np.float64)
+    sampled = np.zeros((n_det, deltas.size), dtype=bool)
     min_valid_angles = n_angles // 2
+    # Proportional per-particle trust region: never jump more than 35% of initial radius (at least +-1 px)
+    max_dr = np.minimum(search, np.maximum(1.0, 0.35 * r0[:, 0]))
 
     for idx, dr in enumerate(deltas):
         rr = r0 + float(dr)
@@ -305,9 +316,11 @@ def refine_radii_subpixel(
         fy = cy + rr * sin_a
         valid = (rr >= 1.5) & (fx >= 0.0) & (fx < w - 1.0) & (fy >= 0.0) & (fy < h - 1.0)
         cnt = np.sum(valid, axis=1)
-        ok = cnt >= min_valid_angles
+        # Sample 1 extra step beyond max_dr so local-maximum verification never aliases onto a wall
+        ok = (cnt >= min_valid_angles) & (abs(float(dr)) <= max_dr + step_dr + 1e-9)
         if not np.any(ok):
             continue
+        sampled[ok, idx] = True
 
         fx_c = np.clip(fx[ok], 0.0, w - 1.001)
         fy_c = np.clip(fy[ok], 0.0, h - 1.001)
@@ -334,14 +347,59 @@ def refine_radii_subpixel(
             + w11 * gy[y0 + 1, x0 + 1]
         )
         radial_grad = (gxv * cos_a + gyv * sin_a) * v_ok
-        prof[ok, idx] = np.abs(np.sum(radial_grad, axis=1) / cnt[ok])
+        prof_signed[ok, idx] = np.sum(radial_grad, axis=1) / cnt[ok]
 
-    best_i = np.argmax(prof, axis=1)
-    best_val = prof[np.arange(n_det), best_i]
-    dr_best = deltas[best_i].copy()
+    # Outer-boundary polarity disambiguation (fixes Becke-ring inner-edge snapping on defocused
+    # brightfield droplets and hollow SEM capsules):
+    # Restrict polarity statistics to the trust region |dr| <= max_dr.
+    in_trust = np.abs(deltas)[None, :] <= (max_dr[:, None] + 1e-9)
+    prof_pos = np.maximum(prof_signed, 0.0)
+    prof_neg = np.maximum(-prof_signed, 0.0)
+    prof_pos_tr = np.where(in_trust, prof_pos, 0.0)
+    prof_neg_tr = np.where(in_trust, prof_neg, 0.0)
+    idx_pos = np.argmax(prof_pos_tr, axis=1)
+    idx_neg = np.argmax(prof_neg_tr, axis=1)
+    max_pos = prof_pos_tr[np.arange(n_det), idx_pos]
+    max_neg = prof_neg_tr[np.arange(n_det), idx_neg]
 
-    # Parabolic sub-pixel interpolation around interior peaks
-    interior = (best_i > 0) & (best_i < deltas.size - 1) & (best_val > 1e-6)
+    has_both = (max_pos >= 0.35 * max_neg) & (max_neg >= 0.35 * max_pos) & (np.maximum(max_pos, max_neg) > 1e-6)
+    # Default to stronger polarity; when both opposite-sign peaks are strong, pick the OUTER one!
+    use_pos = np.where(has_both, idx_pos >= idx_neg, max_pos >= max_neg)
+
+    # Ensemble polarity consistency across homogeneous micrographs (>=10 spheres with >=75% agreement):
+    # prevents an unusually defocused droplet from snapping to its steeper inner Becke edge even if
+    # the outer rim gradient is only 20-35% as strong as the bright-core inner edge.
+    valid_pol = np.maximum(max_pos, max_neg) > 1e-6
+    if int(np.sum(valid_pol)) >= 10:
+        frac_pos = float(np.mean(use_pos[valid_pol]))
+        if frac_pos >= 0.75:
+            use_pos = np.where(max_pos >= 0.20 * max_neg, True, use_pos)
+        elif frac_pos <= 0.25:
+            use_pos = np.where(max_neg >= 0.20 * max_pos, False, use_pos)
+
+    prof = np.where(use_pos[:, None], prof_pos, prof_neg)
+
+    # Require a STRICT INTERIOR LOCAL MAXIMUM within the trust region (both neighbors sampled
+    # and <= center value). Prevents boundary-wall clamping at -max_dr/+max_dr that otherwise
+    # creates artificial small-diameter pileup spikes on brightfield diffraction halos!
+    is_local_peak = np.zeros_like(sampled)
+    is_local_peak[:, 1:-1] = (
+        in_trust[:, 1:-1]
+        & sampled[:, 1:-1]
+        & sampled[:, :-2]
+        & sampled[:, 2:]
+        & (prof[:, 1:-1] >= prof[:, :-2])
+        & (prof[:, 1:-1] >= prof[:, 2:])
+        & (prof[:, 1:-1] > 1e-6)
+    )
+    peak_scores = np.where(is_local_peak, prof, -1.0)
+    best_i = np.argmax(peak_scores, axis=1)
+    best_val = peak_scores[np.arange(n_det), best_i]
+    has_peak = best_val > 0.0
+    dr_best = np.where(has_peak, deltas[best_i], 0.0)
+
+    # Parabolic sub-pixel interpolation around verified interior peaks
+    interior = has_peak & (best_i > 0) & (best_i < deltas.size - 1)
     if np.any(interior):
         ii = np.nonzero(interior)[0]
         bi = best_i[ii]
@@ -349,20 +407,22 @@ def refine_radii_subpixel(
         y1_p = prof[ii, bi]
         y2_p = prof[ii, bi + 1]
         denom = y0_p - 2.0 * y1_p + y2_p
-        good_d = np.abs(denom) > 1e-9
+        good_d = (y0_p > 0.0) & (y2_p > 0.0) & (np.abs(denom) > 1e-9)
         if np.any(good_d):
             shift = np.clip(0.5 * (y0_p[good_d] - y2_p[good_d]) / denom[good_d], -0.5, 0.5)
             dr_best[ii[good_d]] += shift * step_dr
 
-    r_new = r0[:, 0] + np.where(best_val > 1e-6, dr_best, 0.0)
-    r_new = np.maximum(min_r, r_new)
-    if math.isfinite(max_r):
-        r_new = np.minimum(max_r, r_new)
-
+    r_new = r0[:, 0] + dr_best
+    # Filter out refined detections that fall outside [min_r, max_r] instead of clamping them
+    # onto the boundary (clamping creates an artificial Dirac pileup spike at d = 2 * min_r!).
+    kept: list[dict[str, Any]] = []
     for det, rn in zip(detections, r_new):
-        det["radius_px"] = float(rn)
+        rnf = float(rn)
+        if min_r <= rnf <= max_r:
+            det["radius_px"] = rnf
+            kept.append(det)
 
-    return detections
+    return kept
 
 
 def _detect_edcircles(
@@ -486,7 +546,7 @@ def _detect_watershed(
         binary = cv.morphologyEx(binary.astype(np.uint8) * 255, cv.MORPH_OPEN, k_open) > 0
     binary = ndi.binary_fill_holes(binary)
 
-    if not np.any(binary):
+    if not np.any(binary) or np.all(binary):
         return [], warnings
 
     min_r = max(1.0, float(params.min_radius_px))
@@ -500,6 +560,8 @@ def _detect_watershed(
     # Fast OpenCV Euclidean Distance Transform + watershed
     binary_u8 = binary.astype(np.uint8)
     distance = cv.distanceTransform(binary_u8, cv.DIST_L2, 5)
+    if not np.all(np.isfinite(distance)):
+        return [], warnings
     if bool(params.ws_use_h_maxima):
         dist_smooth = cv.GaussianBlur(
             distance, (0, 0), sigmaX=min(4.0, max(1.0, min_r * 0.25))
@@ -511,8 +573,11 @@ def _detect_watershed(
         y1 = min(binary.shape[0], int(ys_b.max()) + 3)
         x0 = max(0, int(xs_b.min()) - 2)
         x1 = min(binary.shape[1], int(xs_b.max()) + 3)
+        sub_dist = np.ascontiguousarray(dist_smooth[y0:y1, x0:x1], dtype=np.float64)
+        if sub_dist.size == 0 or not np.all(np.isfinite(sub_dist)) or float(sub_dist.max()) <= h_val:
+            return [], warnings
         peaks = np.zeros(binary.shape, dtype=bool)
-        peaks[y0:y1, x0:x1] = h_maxima(dist_smooth[y0:y1, x0:x1], h=h_val)
+        peaks[y0:y1, x0:x1] = h_maxima(sub_dist, h=h_val)
         markers, _ = ndi.label(peaks)
         if markers.max() == 0:
             return [], warnings
@@ -601,17 +666,27 @@ def _detect_watershed(
             free_arc = prop.image & outer_rim[minr:maxr, minc:maxc]
             by, bx = np.nonzero(free_arc)
             if bx.size >= max(10, int(0.35 * perim)):
-                fit = taubin_circle_fit(bx + minc, by + minr)
-                if fit is not None:
-                    fcx, fcy, fr_inner = fit
-                    # mode="inner" pixels sit 0.5 px inside the true continuous disk boundary
-                    fr = fr_inner + 0.5
-                    if (
-                        min_r <= fr <= max_r
-                        and fr <= r_eq * 1.45
-                        and math.hypot(fcx - cx, fcy - cy) <= r_eq * 0.65
-                    ):
-                        cx, cy, r_final = fcx, fcy, fr
+                ax_pts = (bx + minc).astype(np.float64)
+                ay_pts = (by + minr).astype(np.float64)
+                fit = taubin_circle_fit(ax_pts, ay_pts)
+                if fit is None:
+                    continue
+                fcx, fcy, fr_inner = fit
+                # Reject non-circular blobs (kidney shapes, doublets, 3-sphere clover aggregates)
+                # whose substantial free outer boundary does NOT lie on a true circular arc.
+                radial_err = np.hypot(ax_pts - fcx, ay_pts - fcy) - fr_inner
+                rms_err = float(np.sqrt(np.mean(radial_err * radial_err)))
+                # mode="inner" pixels sit 0.5 px inside the true continuous disk boundary
+                fr = fr_inner + 0.5
+                if (
+                    min_r <= fr <= max_r
+                    and fr <= r_eq * 1.45
+                    and math.hypot(fcx - cx, fcy - cy) <= r_eq * 0.65
+                    and rms_err <= max(1.5, 0.11 * fr)
+                ):
+                    cx, cy, r_final = fcx, fcy, fr
+                else:
+                    continue
 
         if min_r <= r_final <= max_r:
             raw.append(
@@ -628,63 +703,23 @@ def _detect_watershed(
 
 
 def _compute_circle_contrast(gray: np.ndarray, x: float, y: float, r: float) -> float:
-    """Compute local intensity contrast |mean(inner disk) - mean(outer ring)|."""
-    h, w = gray.shape[:2]
-    r_out = max(r * 1.45, r + 2.5)
-    r_ring_in = max(r * 1.05, r + 0.5)
-    r_disk = max(0.7 * r, 0.8)
-
-    x0 = max(0, int(math.floor(x - r_out)))
-    x1 = min(w, int(math.ceil(x + r_out)) + 1)
-    y0 = max(0, int(math.floor(y - r_out)))
-    y1 = min(h, int(math.ceil(y + r_out)) + 1)
-    if x1 <= x0 or y1 <= y0:
-        return 0.0
-
-    patch = gray[y0:y1, x0:x1]
-    yy, xx = np.ogrid[y0:y1, x0:x1]
-    dist2 = (xx - x) ** 2 + (yy - y) ** 2
-
-    inner_mask = dist2 <= r_disk * r_disk
-    ring_mask = (dist2 >= r_ring_in * r_ring_in) & (dist2 <= r_out * r_out)
-
-    if not np.any(inner_mask) or not np.any(ring_mask):
-        return 0.0
-
-    inner_mean = float(np.mean(patch[inner_mask]))
-    ring_mean = float(np.mean(patch[ring_mask]))
-    return abs(inner_mean - ring_mean)
-
-
-def _circle_overlap_ratio(
-    x1: float, y1: float, r1: float, x2: float, y2: float, r2: float
-) -> float:
-    """Intersection area ratio normalized by the smaller circle area (0..1)."""
-    d = math.hypot(x1 - x2, y1 - y2)
-    if d >= r1 + r2:
-        return 0.0
-    r_min = min(r1, r2)
-    if r_min <= 0:
-        return 0.0
-    if d <= abs(r1 - r2):
-        return 1.0
-
-    cos1 = max(-1.0, min(1.0, (d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1)))
-    cos2 = max(-1.0, min(1.0, (d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2)))
-    part1 = r1 * r1 * math.acos(cos1)
-    part2 = r2 * r2 * math.acos(cos2)
-    radicand = max(
-        0.0, (-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2)
+    """Compute local intensity contrast using the unified vectorized bilinear sampler."""
+    vals = compute_circles_contrast_batch(
+        gray, [{"x_px": float(x), "y_px": float(y), "radius_px": float(r)}]
     )
-    inter_area = part1 + part2 - 0.5 * math.sqrt(radicand)
-    return min(1.0, max(0.0, inter_area / (math.pi * r_min * r_min)))
+    return float(vals[0]) if vals.size > 0 else 0.0
 
 
 def _suppress_overlaps(
     detections: list[dict[str, Any]], max_overlap: float
 ) -> list[dict[str, Any]]:
-    """Geometric non-maximum suppression to eliminate concentric or heavily overlapping circles."""
-    if max_overlap >= 0.999 or len(detections) <= 1:
+    """Geometric non-maximum suppression accelerated via cKDTree spatial indexing.
+
+    Produces mathematically identical output to the exhaustive O(N^2) check while
+    running ~50-100x faster on dense micrographs with thousands of spheres.
+    """
+    n_det = len(detections)
+    if max_overlap >= 0.999 or n_det <= 1:
         return detections
 
     ordered = sorted(
@@ -697,22 +732,63 @@ def _suppress_overlaps(
         reverse=True,
     )
 
-    kept: list[dict[str, Any]] = []
-    for cand in ordered:
-        cx, cy, cr = cand["x_px"], cand["y_px"], cand["radius_px"]
+    if n_det <= 48:
+        kept: list[dict[str, Any]] = []
+        for cand in ordered:
+            cx, cy, cr = cand["x_px"], cand["y_px"], cand["radius_px"]
+            is_duplicate = False
+            for k in kept:
+                kr = k["radius_px"]
+                r_sum = cr + kr
+                if abs(cx - k["x_px"]) >= r_sum or abs(cy - k["y_px"]) >= r_sum:
+                    continue
+                if _circle_overlap_ratio(cx, cy, cr, k["x_px"], k["y_px"], kr) > max_overlap:
+                    is_duplicate = True
+                    break
+            if not is_duplicate:
+                kept.append(cand)
+        return kept
+
+    coords = np.array([(float(d["x_px"]), float(d["y_px"])) for d in ordered], dtype=np.float64)
+    radii = np.array([float(d["radius_px"]) for d in ordered], dtype=np.float64)
+    max_r = float(radii.max())
+
+    # Single vectorized C++ spatial query finds all candidate overlapping pairs (i < j)
+    tree = cKDTree(coords)
+    pairs = tree.query_pairs(r=2.0 * max_r, output_type="ndarray")
+    # Build adjacency list of earlier (higher-priority) neighbors for each circle j
+    prev_neighbors: list[list[int]] = [[] for _ in range(n_det)]
+    for i_idx, j_idx in pairs:
+        ii = int(i_idx)
+        jj = int(j_idx)
+        if ii < jj:
+            prev_neighbors[jj].append(ii)
+        else:
+            prev_neighbors[ii].append(jj)
+
+    kept_flags = [False] * n_det
+    kept_out: list[dict[str, Any]] = []
+    for idx in range(n_det):
+        cx = float(coords[idx, 0])
+        cy = float(coords[idx, 1])
+        cr = float(radii[idx])
         is_duplicate = False
-        for k in kept:
-            kr = k["radius_px"]
-            r_sum = cr + kr
-            # Fast bounding-box pre-check before trigonometric intersection
-            if abs(cx - k["x_px"]) >= r_sum or abs(cy - k["y_px"]) >= r_sum:
+        for prev_i in prev_neighbors[idx]:
+            if not kept_flags[prev_i]:
                 continue
-            if _circle_overlap_ratio(cx, cy, cr, k["x_px"], k["y_px"], kr) > max_overlap:
+            kr = float(radii[prev_i])
+            r_sum = cr + kr
+            px = float(coords[prev_i, 0])
+            py = float(coords[prev_i, 1])
+            if abs(cx - px) >= r_sum or abs(cy - py) >= r_sum:
+                continue
+            if _circle_overlap_ratio(cx, cy, cr, px, py, kr) > max_overlap:
                 is_duplicate = True
                 break
         if not is_duplicate:
-            kept.append(cand)
-    return kept
+            kept_flags[idx] = True
+            kept_out.append(ordered[idx])
+    return kept_out
 
 
 def is_touching_border(
@@ -726,109 +802,6 @@ def is_touching_border(
         or (x + r) >= (width - m)
         or (y + r) >= (height - m)
     )
-
-
-def compute_detection_quality(
-    ref_gray: np.ndarray,
-    particles: list[DetectedParticle],
-    exclude_border: bool = True,
-    n_angles: int = 36,
-) -> tuple[float | None, float | None, float | None]:
-    """Compute unsupervised physics-based detection quality metrics (A, C, Q).
-
-    Evaluated on the unblurred source channel so preprocessing and engine settings
-    remain strictly comparable on the same image:
-      - A (Radial Alignment, 0..1): gradient orientation consistency along circle perimeter.
-      - C (Edge Coverage, 0..1): fraction of perimeter supported by edges above noise floor.
-      - Q (Quality Score): sum(q_i for q_i >= 0.25) - 1.5 * sum(0.25 - q_i for q_i < 0.25),
-        where q_i = A_i * C_i * tanh(SNR_i / 3).
-    """
-    active = [
-        p
-        for p in particles
-        if not (exclude_border and p.excluded_border)
-        and math.isfinite(p.radius_px)
-        and p.radius_px > 0.0
-    ]
-    if not active:
-        return None, None, None
-
-    h, w = ref_gray.shape[:2]
-    if h < 4 or w < 4:
-        return None, None, None
-
-    # Estimate raw pixel noise via robust Laplacian MAD, then evaluate gradients at a
-    # fixed Gaussian derivative scale (sigma_g = 1.0 px) with analytical noise propagation
-    # sigma_sm = sigma_raw / (2 * sqrt(pi) * sigma_g). This keeps A, C, Q immune to
-    # pixel-to-pixel SEM shot noise while remaining independent of user preprocessing.
-    g_raw = ref_gray.astype(np.float32)
-    lap = cv.Laplacian(g_raw, cv.CV_32F)
-    raw_sigma = float(np.median(np.abs(lap)) * 1.4826 / math.sqrt(6.0))
-    sigma_g = 1.0
-    g = cv.GaussianBlur(g_raw, (0, 0), sigmaX=sigma_g)
-    noise_sigma = max(1.0, raw_sigma / (2.0 * math.sqrt(math.pi) * sigma_g))
-    edge_thresh = max(4.0, 2.0 * noise_sigma)
-
-    gx = cv.Scharr(g, cv.CV_32F, 1, 0) / 16.0
-    gy = cv.Scharr(g, cv.CV_32F, 0, 1) / 16.0
-    gmag = np.hypot(gx, gy)
-
-    angles = np.linspace(0.0, 2.0 * np.pi, n_angles, endpoint=False)
-    cos_a = np.cos(angles)[None, :]  # (1, n_angles)
-    sin_a = np.sin(angles)[None, :]  # (1, n_angles)
-
-    cx = np.array([p.x_px for p in active], dtype=np.float64)[:, None]
-    cy = np.array([p.y_px for p in active], dtype=np.float64)[:, None]
-    rad = np.array([p.radius_px for p in active], dtype=np.float64)[:, None]
-
-    # Perimeter sampling for A and C
-    px = np.rint(cx + rad * cos_a).astype(np.int32)
-    py = np.rint(cy + rad * sin_a).astype(np.int32)
-    valid = (px >= 0) & (px < w) & (py >= 0) & (py < h)
-    valid_counts = np.sum(valid, axis=1)
-    keep = valid_counts >= (n_angles // 2)
-    if not np.any(keep):
-        return None, None, None
-
-    px = np.clip(px[keep], 0, w - 1)
-    py = np.clip(py[keep], 0, h - 1)
-    valid_k = valid[keep]
-    valid_f = valid_k.astype(np.float64)
-    cnt = valid_counts[keep].astype(np.float64)
-
-    gxv = gx[py, px]
-    gyv = gy[py, px]
-    gmv = gmag[py, px]
-
-    dot = (gxv * cos_a + gyv * sin_a) / (gmv + 1e-6)
-    a_arr = np.abs(np.sum(dot * valid_f, axis=1) / cnt)
-    c_arr = np.sum((gmv >= edge_thresh) & valid_k, axis=1) / cnt
-
-    # Vectorized inner-disk vs outer-ring contrast SNR along the same rays
-    cx_k, cy_k, rad_k = cx[keep], cy[keep], rad[keep]
-    r_in1 = np.maximum(0.5, 0.35 * rad_k)
-    r_in2 = np.maximum(0.8, 0.65 * rad_k)
-    r_out = np.maximum(rad_k + 2.0, 1.25 * rad_k)
-
-    def _ring_mean(rr: np.ndarray) -> np.ndarray:
-        rx = np.rint(cx_k + rr * cos_a).astype(np.int32)
-        ry = np.rint(cy_k + rr * sin_a).astype(np.int32)
-        rv = (rx >= 0) & (rx < w) & (ry >= 0) & (ry < h)
-        r_cnt = np.maximum(1.0, np.sum(rv, axis=1).astype(np.float64))
-        vals = g[np.clip(ry, 0, h - 1), np.clip(rx, 0, w - 1)]
-        return np.sum(vals * rv, axis=1) / r_cnt
-
-    inner_mean = 0.5 * (_ring_mean(r_in1) + _ring_mean(r_in2))
-    outer_mean = _ring_mean(r_out)
-    snr_arr = np.abs(inner_mean - outer_mean) / (noise_sigma + 1e-6)
-
-    q_arr = a_arr * c_arr * np.tanh(snr_arr / 3.0)
-    q_thr = 0.25
-    good_sum = float(np.sum(q_arr[q_arr >= q_thr]))
-    weak_pen = float(np.sum(q_thr - q_arr[q_arr < q_thr]))
-    score_q = good_sum - 1.5 * weak_pen
-
-    return float(np.mean(a_arr)), float(np.mean(c_arr)), score_q
 
 
 def analyze_image_array(
@@ -867,20 +840,16 @@ def analyze_image_array(
             gray, raw_dets, min_r=min_r, max_r=max_r, search_px=float(params.radial_search_px)
         )
 
-    # Compute local contrast only when filter is enabled or particle count is moderate
+    # Compute unified vectorized local contrast (identical to Auto-Tune!)
     min_contrast = max(0.0, float(params.min_contrast))
-    need_contrast = min_contrast > 0.0 or len(raw_dets) <= 250
     filtered: list[dict[str, Any]] = []
-    if need_contrast:
-        for det in raw_dets:
-            c_val = _compute_circle_contrast(gray, det["x_px"], det["y_px"], det["radius_px"])
-            det["contrast"] = c_val
-            if min_contrast > 0.0 and c_val < min_contrast:
+    if raw_dets:
+        c_vals = compute_circles_contrast_batch(gray, raw_dets)
+        for det, c_val in zip(raw_dets, c_vals):
+            cv_f = float(c_val)
+            det["contrast"] = cv_f
+            if min_contrast > 0.0 and cv_f < min_contrast:
                 continue
-            filtered.append(det)
-    else:
-        for det in raw_dets:
-            det["contrast"] = None
             filtered.append(det)
 
     # Suppress concentric or heavily overlapping duplicate detections

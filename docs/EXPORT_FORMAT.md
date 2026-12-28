@@ -17,16 +17,26 @@ Clicking **Export Results (CSV + JSON + PNG)** creates four files in the selecte
 
 ---
 
-## 2. Batch Export Files
+## 2. Selectable Batch Export Files
 
-Clicking **Export Batch…** creates four files in the selected output folder (with `<stem>` equal to the batch folder name):
+Clicking **Export Batch…** opens the **Export Batch Results** dialog where you can choose any combination of **Aggregated** and **Per-Image** exports (with `<stem>` equal to the batch folder name):
 
-| File | Format | Contents |
-| --- | --- | --- |
-| `<stem>_batch_particles.csv` | UTF-8 CSV | All particles across all processed images, tagged with their source `image_name`. |
-| `<stem>_per_image_summary.csv` | UTF-8 CSV | One summary row per image plus a final `GLOBAL_AGGREGATED` row. |
-| `<stem>_batch_report.json` | JSON | App version, timestamp, global aggregated metrics, per-image metrics, exact `params`, and any file read errors. |
-| `<stem>_batch_histogram_600dpi.png` | PNG (600 dpi) | Publication-ready global aggregated size distribution plot. |
+### Aggregated Data (All Images Combined)
+
+| Option | File | Format | Contents |
+| --- | --- | --- | --- |
+| **Aggregated size distribution plot** | `<stem>_batch_histogram_600dpi.png` | PNG (600 dpi) | Publication-ready global aggregated size distribution plot. |
+| **Aggregated particles CSV** | `<stem>_batch_particles.csv` | UTF-8-BOM CSV | All particles across all processed images: `Image`, `ID`, `X (px)`, `Y (px)`, `Radius (px)`, `Diameter (<unit>)`, `Border Excl`. |
+| **Aggregated metrics CSV** | `<stem>_batch_metrics.csv` | UTF-8-BOM CSV | Two-column (`Metric`, `Value`) granulometry & QC table (`Valid particle count`, `Border-excluded particles`, `Mean diameter`, `σ`, `CV`, `Dn10/50/90`, `Dv10/50/90`, `D[3,2]`, `D[4,3]`, `A`, `C`, `Q`, ISO flag). |
+| **Batch JSON report** | `<stem>_batch_report.json` | JSON | App version, timestamp, global aggregated metrics, per-image metrics, exact `params`, and any file read errors. |
+
+### Per-Image Data (Saved in `per_image/` Subfolder)
+
+| Option | File | Format | Contents |
+| --- | --- | --- | --- |
+| **Size distribution plot for each image** | `per_image/<image>_histogram_600dpi.png` | PNG (600 dpi) | Standalone distribution figure for each individual micrograph. |
+| **Particles CSV for each image** | `per_image/<image>_particles.csv` | UTF-8-BOM CSV | Per-image particle list: `ID`, `X (px)`, `Y (px)`, `Radius (px)`, `Diameter (<unit>)`, `Border Excl`. |
+| **Metrics CSV for each image** | `per_image/<image>_metrics.csv` | UTF-8-BOM CSV | Per-image `Metric`, `Value` granulometry & QC table. |
 
 ---
 

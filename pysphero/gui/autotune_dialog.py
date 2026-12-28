@@ -1,4 +1,4 @@
-"""Configuration and comparative podium dialogs for PySphero's 3-tier Auto-Tune."""
+"""Configuration and comparative podium dialogs for PySphero's unified Auto-Tune."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -17,7 +16,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QPushButton,
-    QRadioButton,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -35,7 +33,7 @@ def _fmt_eta(lo: float, hi: float) -> str:
 
 
 class AutoTuneConfigDialog(QDialog):
-    """Pre-launch dialog letting the user pick Fast / Thorough / Complete mode and scope."""
+    """Pre-launch dialog for PySphero's unified Auto-Tune (scope & radius constraints)."""
 
     def __init__(
         self,
@@ -57,46 +55,28 @@ class AutoTuneConfigDialog(QDialog):
         h, w = roi_shape
         intro = QLabel(
             f"Automatically optimize preprocessing, detection engine, and parameters on the active ROI "
-            f"(<b>{w}×{h} px</b>) using physics-based quality scoring (<b>A</b>, <b>C</b>, <b>Q</b>).<br>"
+            f"(<b>{w}×{h} px</b>) using PySphero's unified physics-based quality score (<b>A</b>, <b>C</b>, <b>Q</b>).<br>"
             "<i>Scale calibration, ROI cropping, and Stats/Style settings are never modified.</i>"
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
-        # Mode selection (Fast / Thorough / Complete)
-        grp_mode = QGroupBox("Optimization Level")
-        mv = QVBoxLayout(grp_mode)
-        self._mode_group = QButtonGroup(self)
-
-        self.rad_fast = QRadioButton()
-        self.rad_thorough = QRadioButton()
-        self.rad_complete = QRadioButton()
-        self.rad_thorough.setChecked(True)
-
-        self._mode_group.addButton(self.rad_fast)
-        self._mode_group.addButton(self.rad_thorough)
-        self._mode_group.addButton(self.rad_complete)
-
-        self.lbl_fast_desc = QLabel(
-            "   Image diagnostics + top targeted presets per engine + radial refinement."
+        # Pipeline summary & estimated time
+        grp_info = QGroupBox("Optimization Pipeline")
+        iv = QVBoxLayout(grp_info)
+        lbl_steps = QLabel(
+            "<b>1. Global Exploration:</b> Stratified Sobol search across coupled preprocessing & engine parameters.<br>"
+            "<b>2. Full-Res Refinement:</b> Coupled 2D grids, bidirectional radius bounds, and multi-pass joint tuning.<br>"
+            "<b>3. Continuous Local Polish:</b> Fine ±½-step threshold & post-filter optimization on the winning engine."
         )
-        self.lbl_thorough_desc = QLabel(
-            "   6 cached preprocessings + fast full-parameter ascent (incl. instant shape/contrast/NMS sweep)."
-        )
-        self.lbl_complete_desc = QLabel(
-            "   9 preprocessings + 2D coupled grids + preprocessing fine-tuning + local ±½-step fine-zoom."
-        )
-        for lbl in (self.lbl_fast_desc, self.lbl_thorough_desc, self.lbl_complete_desc):
-            lbl.setStyleSheet("color: #546e7a; font-size: 11px; margin-bottom: 4px;")
-            lbl.setWordWrap(True)
+        lbl_steps.setWordWrap(True)
+        lbl_steps.setStyleSheet("color: #37474f; font-size: 11px;")
+        iv.addWidget(lbl_steps)
 
-        mv.addWidget(self.rad_fast)
-        mv.addWidget(self.lbl_fast_desc)
-        mv.addWidget(self.rad_thorough)
-        mv.addWidget(self.lbl_thorough_desc)
-        mv.addWidget(self.rad_complete)
-        mv.addWidget(self.lbl_complete_desc)
-        layout.addWidget(grp_mode)
+        self.lbl_eta = QLabel()
+        self.lbl_eta.setStyleSheet("color: #1565c0; font-weight: 600; margin-top: 4px;")
+        iv.addWidget(self.lbl_eta)
+        layout.addWidget(grp_info)
 
         # Scope & radius bounds
         grp_opts = QGroupBox("Scope & Constraints")
@@ -144,23 +124,13 @@ class AutoTuneConfigDialog(QDialog):
 
     def _update_time_labels(self) -> None:
         scope = str(self.cmb_scope.currentData() or "all")
-        lo_f, hi_f = estimate_autotune_seconds(self._roi_shape, "fast", scope)
-        lo_t, hi_t = estimate_autotune_seconds(self._roi_shape, "thorough", scope)
-        lo_c, hi_c = estimate_autotune_seconds(self._roi_shape, "complete", scope)
-        self.rad_fast.setText(f"Fast  ({_fmt_eta(lo_f, hi_f)})")
-        self.rad_thorough.setText(f"Thorough — Recommended  ({_fmt_eta(lo_t, hi_t)})")
-        self.rad_complete.setText(f"Complete  ({_fmt_eta(lo_c, hi_c)})")
+        lo, hi = estimate_autotune_seconds(self._roi_shape, "complete", scope)
+        self.lbl_eta.setText(f"Estimated duration: {_fmt_eta(lo, hi)}")
 
     def selected_options(self) -> tuple[str, str, bool]:
-        if self.rad_fast.isChecked():
-            mode = "fast"
-        elif self.rad_complete.isChecked():
-            mode = "complete"
-        else:
-            mode = "thorough"
         scope = str(self.cmb_scope.currentData() or "all")
         keep_r = bool(self.chk_keep_radius.isChecked())
-        return mode, scope, keep_r
+        return "complete", scope, keep_r
 
 
 class AutoTuneResultDialog(QDialog):
@@ -188,11 +158,10 @@ class AutoTuneResultDialog(QDialog):
         pol_txt = "Dark spheres on bright background" if d.dark_objects else "Bright spheres on dark background"
         cancel_txt = "  <b>(Canceled early — showing best found so far)</b>" if result.canceled else ""
         summary = QLabel(
-            f"<b>Mode:</b> {result.mode.capitalize()}  |  "
             f"<b>Tested:</b> {result.total_tested} configurations in {result.elapsed_s:.1f} s{cancel_txt}<br>"
             f"<b>Diagnostics:</b> Noise σ = {d.raw_noise_sigma:.1f}  |  "
             f"Polarity: {pol_txt}  |  "
-            f"Radius bounds: {d.est_min_r}–{d.est_max_r} px ({d.radius_source})"
+            f"Initial radius probe: {d.est_min_r}–{d.est_max_r} px ({d.radius_source})"
         )
         summary.setWordWrap(True)
         summary.setStyleSheet(
@@ -201,8 +170,8 @@ class AutoTuneResultDialog(QDialog):
         layout.addWidget(summary)
 
         hint = QLabel(
-            "The winning configuration has already been applied. Click any row below to preview "
-            "another engine live on your image:"
+            "The winning configuration has already been applied (ranked strictly by unified Quality Q). "
+            "Click any row below to preview another engine live on your image:"
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #455a64;")
@@ -259,7 +228,7 @@ class AutoTuneResultDialog(QDialog):
         ]
         for col_i, txt in enumerate(vals):
             item = QTableWidgetItem(txt)
-            if col_i != 1:
+            if col_i in (0, 2, 3, 4, 5):
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             if row_i == 0:
                 font = item.font()
@@ -268,10 +237,10 @@ class AutoTuneResultDialog(QDialog):
                 item.setBackground(QColor("#e8f5e9"))
             self.tbl_podium.setItem(row_i, col_i, item)
 
-    def _on_row_clicked(self, row: int, _col: int) -> None:
-        if 0 <= row < len(self._result.engine_podium):
+    def _on_row_clicked(self, row_i: int, _col_i: int) -> None:
+        if 0 <= row_i < len(self._result.engine_podium):
             self._restored = False
-            self._on_preview(self._result.engine_podium[row].params)
+            self._on_preview(self._result.engine_podium[row_i].params)
 
     def _handle_restore(self) -> None:
         self._restored = True

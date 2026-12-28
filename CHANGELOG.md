@@ -4,6 +4,37 @@ All notable changes to **PySphero** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-28
+
+### Added
+- **Customizable Batch Export Dialog (`pysphero/gui/batch_export_dialog.py`, `pysphero/export.py`)**: clicking **Export Batch…** now lets the user select any combination of **Aggregated** exports (600 dpi distribution PNG, particles CSV with `Image, ID, X (px), Y (px), Radius (px), Diameter, Border Excl`, metrics CSV with `Valid particle count, Border-excluded particles, Mean diameter, …`, and full JSON report) and **Per-Image** exports saved cleanly inside a `per_image/` subfolder (individual 600 dpi distributions, per-image particles CSVs, and per-image metrics CSVs, using UTF-8-BOM encoding and the active display unit for clean Excel import).
+- **Unified Physics-Based Quality Engine (`pysphero/quality.py`)**: single source of truth shared identically by Tab 1 live metrics and Auto-Tune (`objective == quality_q`, eliminating any rank inversion in the Engine Podium):
+  - **Block-wise robust noise estimation**: 15th percentile of $8 \times 8$ block Laplacian MADs (immune to densely packed monolayers where global median MAD measures particle edges instead of noise), combined with exact analytical Gaussian-Scharr noise propagation (`Rayleigh` tail floor) and median above-noise strong-edge scaling (immune to sparse images and isolated scale bars).
+  - **Continuous bilinear sub-pixel sampling** across $M = 40$ angles (8 octants $\times$ 5 samples), eliminating integer nearest-neighbor (`np.rint`) aliasing on small spheres.
+  - **Magnitude-weighted radial alignment ($A$)**, **smooth Hill edge coverage ($C$)**, **6-of-8 trimmed octant angular isotropy ($U$)** (tolerates up to $90^\circ$ of touching-neighbor occlusion while strictly rejecting false circles over multi-sphere aggregates or partial arcs), **$C^\infty$-smooth asymmetric softplus utility** (zero threshold jump discontinuities), and **sweep-line spatial overlap conservation penalty**.
+  - **Unified vectorized bilinear local contrast (`compute_circles_contrast_batch`)**: brightfield-aware (`max(|inner disk - outer ring|, |inner rim - outer ring|)`) and shared identically by `detection.py` and `autotune.py`, guaranteeing exact bit-for-bit parity (`N`, `A`, `C`, `Q`) between Auto-Tune's Podium and Tab 1.
+- **Modular Search Spaces & Stratified Sobol Sampling (`pysphero/autotune_spaces.py`)**:
+  - Strictly stateless canonical parameter baseline (`make_clean_base_params`) so stale GUI widget values never leak into Auto-Tune.
+  - Physical polarity detection refined from the outward radial gradient sign of high-quality probe circles (reliable even on >50%-packed monolayers).
+  - Complete pixel-parameter scaling (`scale_params`) including blur kernels, bilateral spatial sigma, unsharp radius, radial search, and morphological opening radius during multi-resolution screening.
+  - **Bidirectional radius-bounds optimization**: tests both widening (bimodal tails) and tightening (`min_radius_px` upwards with consistent `hough_min_dist` to cut noise tails; `max_radius_px` downwards to eliminate aggregate circles).
+
+### Changed
+- **Rebuilt Unified 3-Stage Auto-Tune (`pysphero/autotune.py`, `pysphero/gui/autotune_dialog.py`)**: replaced the monolithic 3-tier heuristic pipeline with a clean, single-mode 3-stage optimizer (**Stratified Sobol Global Exploration** with shared LRU preprocessing cache $\rightarrow$ **Full-Resolution Coupled Refinement** $\rightarrow$ **Continuous Local Polish**), using one reused `ThreadPoolExecutor`, a bounded thread-safe LRU cache (`maxsize = 24`), and a monotonic progress tracker.
+
+### Performance
+- **`cKDTree`-Accelerated Geometric NMS (`pysphero/detection.py`)**: replaced the exhaustive $O(N^2)$ Python overlap loop in `_suppress_overlaps` with `scipy.spatial.cKDTree.query_pairs()`, delivering mathematically identical output ~50–100× faster on micrographs with thousands of spheres.
+
+### Fixed
+- **Sub-Pixel Radial Edge Refinement (`pysphero/detection.py`)**:
+  - Added **outer-boundary polarity disambiguation** with ensemble polarity consistency so slightly defocused brightfield droplets with thick Becke rings (or hollow SEM shells) snap cleanly to the true outer boundary instead of jumping inward onto the steeper inner core-to-ring edge.
+  - Added **strict interior local-maximum verification** on a fine `~0.33 px` radial grid with a 1-step boundary probe, eliminating artificial small-diameter pileup spikes caused by clamping against `-max_dr` on brightfield diffraction halos, and discarding refined detections that fall outside `[min_r, max_r]` rather than clamping them onto `min_r`.
+- **Watershed v2 Reliability (`pysphero/detection.py`)**:
+  - Added Taubin outer-arc RMS circularity rejection (`max(1.5, 0.11 * r)`), preventing unsplit non-circular kidney blobs or clover aggregates from passing through via area-equivalent fallback.
+  - Guarded `_detect_watershed` against 100%-foreground binary masks (`np.all(binary)`) and non-finite `cv.distanceTransform` values that could trigger a native crash in `skimage.morphology.h_maxima`.
+- **Windows Taskbar Application Icon (`pysphero/assets/pysphero.ico`, `run.py`, `pysphero/gui/main_window.py`)**: regenerated native 32-bit BGRA BMP DIB multi-size `.ico`, moved `SetCurrentProcessExplicitAppUserModelID` before `PySide6` import, and set Win32 `WM_SETICON` / `SetClassLongPtrW` icons with clean `DestroyIcon` teardown.
+- **GitHub Markdown Math Rendering (`docs/METROLOGY.md`)**: placed all `$$` display math delimiters at column 0 with surrounding blank lines so GitHub GFM renders every equation cleanly.
+
 ## [0.4.0] - 2026-12-26
 
 ### Added

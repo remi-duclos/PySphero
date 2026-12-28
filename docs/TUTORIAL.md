@@ -45,7 +45,7 @@ This guide walks through a complete analysis workflow in **PySphero** and docume
 | **Save Parameters JSON…** | Saves all current scale, ROI, preprocessing, detection, metrology, and circle style parameters to a user-named JSON file inside `parameters/` for reproducible lab protocols. |
 | **Auto-recompute** | When checked, automatically re-runs analysis in a background thread (`260 ms` debounce) whenever a parameter changes. Uncheck on very large images if you prefer to adjust several fields before clicking **Analyze Now**. |
 | **Analyze Now** | Immediately triggers detection with the current parameters. |
-| **Auto-Tune…** | Opens the 3-tier physics-guided Auto-Tune wizard (**Fast / Thorough / Complete**) to automatically optimize preprocessing, detection engine, and parameters using objective `A`, `C`, `Q` quality scoring. |
+| **Auto-Tune…** | Opens PySphero's unified physics-guided Auto-Tune wizard (3-stage Sobol exploration, full-resolution refinement, and local polish) to automatically optimize preprocessing, detection engine, and parameters using the exact same `A`, `C`, `Q` quality score shown in Tab 1. |
 | **Export Results (CSV + JSON + PNG)** | Exports raw particle data, a full JSON report, a combined annotated figure, and a 600 dpi distribution figure. See [EXPORT_FORMAT.md](EXPORT_FORMAT.md). |
 
 ---
@@ -119,15 +119,15 @@ Check **Show preprocessed image (grayscale)** at the top of the tab at any time 
 
 ### Automated Parameter Tuning (Auto-Tune)
 
-Click **Auto-Tune…** in the top toolbar to let PySphero automatically diagnose your micrograph (noise floor, shading, polarity, and sphere radius range) and optimize preprocessing, engine selection, and parameters via `A`, `C`, and `Q` evaluated on the fixed source channel. Spatial scale, ROI crop, and Stats/Style settings are never modified.
+Click **Auto-Tune…** in the top toolbar to let PySphero automatically diagnose your micrograph (block-wise noise floor, illumination shading, gradient-sign physical polarity, and characteristic sphere radius range) and run a **strictly stateless, unified 3-stage optimizer** maximizing the exact same physics-based quality score `Q` displayed in Tab 1. Spatial scale, ROI crop, and Stats/Style settings are never modified.
 
-| Level | Strategy | Best For |
+| Stage | Strategy | Purpose |
 | --- | --- | --- |
-| **Fast** | Physics diagnostics + top targeted presets per engine + radial refinement check | Instant first pass on clean images |
-| **Thorough (Recommended)** | 6 preprocessings (`Median 3`, `Gaussian 5`, `Bilateral`, `Flat-field`, `Rolling Ball`, `CLAHE`, multi-res Phase 1 on `> 1.8 MP`) + full-res ascent over all engine params (incl. `dp=1.0`, `peak_local_max`) & instant shape/contrast/NMS sweeps | Daily OM / SEM / TEM analysis |
-| **Complete** | 9 preprocessings (adds `Top-hat / Black-hat`, `Stretch`, `Unsharp`) + 2D coupled grids + competitive-engine preprocessing fine-tuning + **Phase 4 `±½-step` local fine-zoom & radius-bounds guard** | Difficult low-contrast / textured micrographs or batch protocol setup |
+| **1. Global Exploration** | Stratified **Sobol** quasi-random search jointly sampling coupled preprocessing & engine parameters across every engine (shared LRU preprocessing cache; optional full-kernel-scaled multi-res screening on `> 3.0 MP` images with top-4 full-res verification per engine) | Fairly explores all engines without judging any engine on a single fixed default |
+| **2. Full-Res Refinement** | Coupled 2D grids around correlated pairs + **bidirectional radius-bounds optimization** (both widening bimodal tails and tightening noisy/aggregate bounds) + joint engine, preprocessing (`CLAHE` + `Stretch` combinable), and instant post-filter sweeps | Escapes coupled local optima and optimizes preprocessing + thresholds together at 100% full resolution |
+| **3. Continuous Local Polish** | Winner threshold re-adaptation + final bidirectional radius check + `±½-step` continuous fine-zoom and post-filter polish | Squeezes out final sub-pixel precision on the winning engine |
 
-Before launching, you can restrict Auto-Tune to **Current engine only** or check **Keep my current Min/Max radius bounds**. When complete, a non-modal **Engine Podium** dialog lists the best configuration per engine (`N`, `A`, `C`, `Q`) so you can click any row for instant live preview or click **Restore Previous Parameters** to undo in one click.
+Before launching, you can restrict Auto-Tune to **Current engine only** or check **Keep my current Min/Max radius bounds**. When complete, a non-modal **Engine Podium** dialog lists the best configuration per engine (`N`, `A`, `C`, `Q`), strictly ordered by the unified `Q` column (matching Tab 1 identically). Click any row for instant live preview while zooming/panning freely, or click **Restore Previous Parameters** to undo in one click.
 
 ### Hough ALT vs. EDCircles vs. Watershed v2: Which Should I Pick?
 
@@ -196,12 +196,12 @@ Applied identically after Hough ALT, EDCircles, or Watershed v2:
 
 | Parameter | Default | Range | Description & Guidance |
 | --- | --- | --- | --- |
-| **Sub-pixel radial edge refinement** | Off | Checked / Unchecked | Samples the signed Scharr radial gradient along 36 directions around each detected circle and snaps its radius to the parabolic sub-pixel gradient peak. Strongly recommended for brightfield optical droplets where thick dark Becke rings cause Hough ALT to slightly underestimate true outer diameters. |
-| **Refinement window (±)** | `2.5 px` | `0.5` – `8.0 px` | Half-width of the radial search window around each initial radius (`±2.5 px` is a good default). |
+| **Sub-pixel radial edge refinement** | Off | Checked / Unchecked | Samples the signed Scharr radial gradient along 36 directions on a fine `~0.33 px` radial grid within each sphere's proportional trust region (`≤ 35%` of initial radius) and snaps only to a verified **interior local outer-boundary peak** via parabolic sub-pixel interpolation. Automatic outer-boundary polarity disambiguation prevents defocused brightfield droplets from snapping inward onto thick inner Becke rings and prevents artificial boundary-wall pileups. |
+| **Refinement window (±)** | `2.5 px` | `0.5` – `8.0 px` | Maximum half-width of the radial search window around each initial radius (`±2.5 px` is a good default). |
 | **Exclude spheres touching image borders** | On | Checked / Unchecked | Flags and excludes spheres clipped by the ROI edges from statistical metrics (prevents stereological edge bias). Excluded spheres remain visible in dashed style (`Border` color). |
 | **Border margin** | `2 px` | `0` – `100 px` | Safety margin inside each ROI edge. Any circle whose perimeter comes within `Border margin` pixels of an edge is marked as border-excluded. |
-| **Min local contrast** | `0.0` (off) | `0.0` – `200.0` | Filters out "ghost" circles detected in empty noisy background by requiring $\lvert\mu_{\text{inner disk}} - \mu_{\text{outer ring}}\rvert \ge \text{threshold}$. Try `10`–`30` on noisy images. |
-| **Max overlap (NMS)** | `0.35` | `0.05` – `1.00` | Geometric non-maximum suppression based on intersection area divided by the smaller circle's area. Eliminates concentric false circles and duplicate detections (`1.0` = disabled). |
+| **Min local contrast** | `0.0` (off) | `0.0` – `200.0` | Filters out "ghost" circles detected in empty noisy background using unified bilinear contrast `max(|inner disk - outer ring|, |inner rim - outer ring|) ≥ threshold` (brightfield-aware for hollow-core optical droplets). Try `10`–`30` on noisy images. |
+| **Max overlap (NMS)** | `0.35` | `0.05` – `1.00` | `cKDTree`-accelerated geometric non-maximum suppression based on intersection area divided by the smaller circle's area. Eliminates concentric false circles and duplicate detections (`1.0` = disabled). |
 
 ---
 
@@ -246,9 +246,9 @@ Located at the top of **1. Visual Analysis**:
 ### Live Detection & Quality Control Table (`N`, `Border`, `A`, `C`, `Q`)
 Directly beneath the annotated micrograph in **1. Visual Analysis** (and with full descriptions in **2. Metrics & Particles**), PySphero displays a compact **Current vs. Previous** table whenever you adjust parameters:
 - **Valid Spheres (`N`) & Border Excluded**: active particle count (including manual additions) and border-clipped spheres.
-- **`A` (Radial Alignment, `0–1`)**: how accurately circle boundaries align with the true sphere edges (`> 0.75` is strong; watch it climb when enabling *Sub-pixel radial edge refinement* on brightfield droplets).
-- **`C` (Edge Coverage, `0–1`)**: fraction of each circle backed by real edges above the image noise floor (drops if background noise triggers ghost circles).
-- **`Q` (Quality Score)**: combines count and fit quality while penalizing weak detections. On the **same micrograph**, aim for higher `Q` together with high `A` and `C`.
+- **`A` (Radial Alignment, `0–1`)**: magnitude-weighted bilinear gradient alignment along circle boundaries (`> 0.75` is strong; watch it climb when enabling *Sub-pixel radial edge refinement* on brightfield droplets).
+- **`C` (Edge Coverage, `0–1`)**: smooth Hill edge support above the adaptive noise/contrast floor (drops if background noise triggers ghost circles).
+- **`Q` (Unified Quality Score)**: smooth $C^\infty$ composite score combining `A`, `C`, 6-of-8 octant angular isotropy (rejects aggregates & partial arcs while tolerating touching neighbors), contrast SNR, and a spatial overlap conservation penalty. Identical to the score optimized by **Auto-Tune** — on the **same micrograph**, aim for higher `Q` together with high `A` and `C`.
 
 ### Circle Overlay Style (Instant In-Place Updates)
 - **Valid / Border / Manual color buttons**: open the native color picker for each sphere category.
@@ -269,7 +269,7 @@ Use **3. Batch Processing** when a single micrograph does not contain enough sph
 3. Click **Run Batch (Current Parameters)**. Processing runs asynchronously in a background thread with a live progress bar and a **Cancel** button.
 4. Review the **per-image table** and the **GLOBAL AGGREGATED** row, along with the combined distribution plot on the right.
 5. **Double-click any image row** to immediately load that micrograph into **1. Visual Analysis** for visual QA.
-6. Click **Export Batch…** to save the aggregated CSV, per-image summary CSV, JSON report, and 600 dpi histogram.
+6. Click **Export Batch…** to open the batch export selector and choose any combination of aggregated exports (600 dpi distribution, particles CSV, metrics CSV, JSON report) and/or per-image exports (individual distributions, particles CSVs, and metrics CSVs saved in a `per_image/` subfolder).
 
 ---
 
@@ -290,7 +290,7 @@ Use **3. Batch Processing** when a single micrograph does not contain enough sph
 - **Stats**: enable **Volume** weighting (`Dv10/Dv50/Dv90`, `D[4,3]`) to compare directly with laser diffraction granulometry (e.g., Mastersizer), and toggle **ISO 13322-1 Miles-Lantuéjoul** when large spheres are appreciable relative to image width.
 
 ### Recipe C — TEM Nanoparticles (dark spheres on bright carbon film)
-- **Scale**: set **Active scale** down to `0.05–2.0 nm/px` (note: diameters are currently reported in µm; e.g., `0.025 µm = 25 nm`).
+- **Scale**: select **`Nanometers (nm)`** in **Scale unit** and set **Active scale** down to `0.05–2.0 nm/px` (all plots, metrics, and tables adapt automatically to `nm`).
 - **Preproc.**: `Background correction = Rolling ball (bright bg)` or `Gaussian flat-field division`, `Denoising = Bilateral (5 px)` or `None` if particles are `< 6 px` in radius.
 - **Detection**: **EDCircles (NFA)**, **Watershed v2** (`Dark objects = On`, `Sauvola local`, `Taubin fit = On`), or **Hough ALT** (`param2 = 0.75–0.82`).
 - **Stats**: inspect **Sauter mean $D[3,2]$** for surface-area-related applications (catalysis).

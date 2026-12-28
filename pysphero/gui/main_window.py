@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction, QColor, QIcon
+from PySide6.QtGui import QAction, QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QColorDialog,
@@ -52,7 +55,7 @@ from ..detection import (
     compute_detection_quality,
     is_touching_border,
 )
-from ..export import export_batch_result, export_single_result
+from ..export import BatchExportOptions, export_batch_result, export_single_result
 from ..image_io import (
     crop_image,
     extract_scale_from_metadata,
@@ -72,6 +75,7 @@ from ..models import (
 from ..plotting import draw_annotated_image, draw_distribution, update_overlay_style
 from ..presets import load_presets, save_presets
 from .autotune_dialog import AutoTuneConfigDialog, AutoTuneResultDialog
+from .batch_export_dialog import BatchExportDialog
 from .batch_worker import AutoTuneWorker, BatchWorker, SingleImageWorker
 from .canvas import InteractiveImageCanvas, PlotCanvas
 
@@ -214,6 +218,28 @@ def _fmt_len(
     return f"{val_u:.{dec}f}{suffix}"
 
 
+def load_app_icon() -> QIcon:
+    """Build a crisp multi-size QIcon for title bar, taskbar, Alt-Tab, and dialogs."""
+    icon = QIcon()
+    png_path = get_asset_path("pysphero_logo.png")
+    if png_path.exists():
+        base = QPixmap(str(png_path))
+        if not base.isNull():
+            for sz in (16, 24, 32, 48, 64, 128, 256):
+                scaled = base.scaled(
+                    sz,
+                    sz,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                icon.addPixmap(scaled)
+            return icon
+    ico_path = get_asset_path("pysphero.ico")
+    if ico_path.exists():
+        return QIcon(str(ico_path))
+    return icon
+
+
 class _NumericTableWidgetItem(QTableWidgetItem):
     """QTableWidgetItem that sorts numerically rather than lexicographically."""
 
@@ -243,13 +269,12 @@ class MainWindow(QMainWindow):
         self.resize(1480, 900)
         self.setStyleSheet(STYLESHEET)
 
-        # Application window icon (multi-size .ico on Windows, PNG fallback)
-        ico_path = get_asset_path("pysphero.ico")
-        png_path = get_asset_path("pysphero_logo.png")
-        if ico_path.exists():
-            self.setWindowIcon(QIcon(str(ico_path)))
-        elif png_path.exists():
-            self.setWindowIcon(QIcon(str(png_path)))
+        # Application window icon (multi-size crisp QIcon + native Win32 HICON in showEvent)
+        self._win_hicons: list[int] = []
+        self._win_icon_applied: bool = False
+        app_icon = load_app_icon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
 
         # Circle overlay style (visual preview & PNG export)
         self._circle_color: str = "#39ff14"
@@ -2487,7 +2512,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(status_msg)
 
     # ------------------------------------------------------------------
-    # Auto-Tune (Fast / Thorough / Complete)
+    # Auto-Tune (Unified 3-Stage Optimizer)
     # ------------------------------------------------------------------
 
     def open_autotune_dialog(self) -> None:
@@ -2508,7 +2533,7 @@ class MainWindow(QMainWindow):
 
     def start_autotune(
         self,
-        mode: str = "thorough",
+        mode: str = "complete",
         scope: str = "all",
         keep_radius_bounds: bool = False,
         sync: bool | None = None,
@@ -2540,10 +2565,10 @@ class MainWindow(QMainWindow):
 
         self.btn_autotune.setEnabled(False)
         self.btn_run.setEnabled(False)
-        self.statusBar().showMessage(f"Auto-Tune ({mode}) running…")
+        self.statusBar().showMessage("Auto-Tune running…")
 
         progress = QProgressDialog("Initializing Auto-Tune…", "Cancel", 0, 100, self)
-        progress.setWindowTitle(f"PySphero Auto-Tune ({mode.capitalize()})")
+        progress.setWindowTitle("PySphero Auto-Tune")
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.setMinimumWidth(420)
         progress.setMinimumDuration(0)
@@ -2619,7 +2644,7 @@ class MainWindow(QMainWindow):
         w = result.winner
         self.apply_params(w.params)
         self.statusBar().showMessage(
-            f"Auto-Tune ({result.mode}): {w.label} — N={w.count}, "
+            f"Auto-Tune: {w.label} — N={w.count}, "
             f"A={w.alignment_a:.2f}, C={w.coverage_c:.2f}, Q={w.quality_q:.1f} ({result.elapsed_s:.1f} s)."
         )
 
@@ -2704,7 +2729,18 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Export Error", f"Export failed:\n{exc}")
 
     def _show_export_success(self, out_dir: Path, paths: dict[str, Path]) -> None:
-        files_list = "\n".join(f"• {p.name}" for p in paths.values())
+        all_paths = list(paths.values())
+        rel_names: list[str] = []
+        for p in all_paths:
+            try:
+                rel_names.append(str(p.relative_to(out_dir)))
+            except ValueError:
+                rel_names.append(p.name)
+        if len(rel_names) <= 12:
+            files_list = "\n".join(f"• {name}" for name in rel_names)
+        else:
+            shown = "\n".join(f"• {name}" for name in rel_names[:10])
+            files_list = f"{shown}\n• … and {len(rel_names) - 10} more files ({len(rel_names)} total)"
         msg = QMessageBox(self)
         msg.setIcon(QMessageBox.Icon.Information)
         msg.setWindowTitle("Export Complete")
@@ -2901,16 +2937,100 @@ class MainWindow(QMainWindow):
         if self._batch_result is None:
             return
         default_dir = str(self._batch_folder) if self._batch_folder else str(Path.home())
-        out_dir = QFileDialog.getExistingDirectory(
-            self, "Select Output Folder for Batch Results", default_dir
+        dlg = BatchExportDialog(
+            image_count=len(self._batch_result.image_results),
+            default_dir=default_dir,
+            display_unit=self._batch_result.params.display_unit,
+            parent=self,
         )
-        if not out_dir:
+        if dlg.exec() != BatchExportDialog.DialogCode.Accepted:
+            return
+        out_dir = dlg.selected_output_dir()
+        opts = dlg.selected_options()
+        if not opts.any_selected():
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            paths = export_batch_result(self._batch_result, out_dir, options=opts)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Batch Export Error", f"Export failed:\n{exc}")
+            return
+        QApplication.restoreOverrideCursor()
+        self._show_export_success(out_dir, paths)
+
+    def _apply_windows_taskbar_icon(self) -> None:
+        """Push native Win32 BIG/SMALL HICONs to the HWND and window class for reliable taskbar display."""
+        if (
+            self._win_icon_applied
+            or sys.platform != "win32"
+            or os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+        ):
+            return
+        ico_path = get_asset_path("pysphero.ico")
+        if not ico_path.exists():
             return
         try:
-            paths = export_batch_result(self._batch_result, out_dir)
-            self._show_export_success(Path(out_dir), paths)
-        except Exception as exc:
-            QMessageBox.critical(self, "Batch Export Error", f"Export failed:\n{exc}")
+            u32 = ctypes.windll.user32
+            u32.GetSystemMetrics.argtypes = [ctypes.c_int]
+            u32.GetSystemMetrics.restype = ctypes.c_int
+            u32.LoadImageW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_wchar_p,
+                ctypes.c_uint,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            u32.LoadImageW.restype = ctypes.c_void_p
+            u32.SendMessageW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            u32.SendMessageW.restype = ctypes.c_void_p
+            set_class_ptr = getattr(u32, "SetClassLongPtrW", u32.SetClassLongW)
+            set_class_ptr.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+            set_class_ptr.restype = ctypes.c_void_p
+
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+
+            IMAGE_ICON = 1
+            LR_LOADFROMFILE = 0x0010
+            WM_SETICON = 0x0080
+            ICON_SMALL = 0
+            ICON_BIG = 1
+            GCLP_HICON = -14
+            GCLP_HICONSM = -34
+            SM_CXICON, SM_CYICON = 11, 12
+            SM_CXSMICON, SM_CYSMICON = 49, 50
+
+            big_w = max(32, u32.GetSystemMetrics(SM_CXICON))
+            big_h = max(32, u32.GetSystemMetrics(SM_CYICON))
+            sm_w = max(16, u32.GetSystemMetrics(SM_CXSMICON))
+            sm_h = max(16, u32.GetSystemMetrics(SM_CYSMICON))
+            ico_str = str(ico_path.resolve())
+
+            h_big = u32.LoadImageW(None, ico_str, IMAGE_ICON, big_w, big_h, LR_LOADFROMFILE)
+            h_sm = u32.LoadImageW(None, ico_str, IMAGE_ICON, sm_w, sm_h, LR_LOADFROMFILE)
+            if h_big:
+                self._win_hicons.append(int(h_big))
+                u32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, h_big)
+                set_class_ptr(hwnd, GCLP_HICON, h_big)
+            if h_sm:
+                self._win_hicons.append(int(h_sm))
+                u32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_sm)
+                set_class_ptr(hwnd, GCLP_HICONSM, h_sm)
+            self._win_icon_applied = True
+        except Exception:
+            pass
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        self._apply_windows_taskbar_icon()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         """Cleanly cancel and wait for any running background workers before exiting."""
@@ -2922,4 +3042,14 @@ class MainWindow(QMainWindow):
             self._batch_worker.wait(3000)
         if self._analysis_worker is not None and self._analysis_worker.isRunning():
             self._analysis_worker.wait(2000)
+        if sys.platform == "win32" and self._win_hicons:
+            try:
+                u32 = ctypes.windll.user32
+                u32.DestroyIcon.argtypes = [ctypes.c_void_p]
+                u32.DestroyIcon.restype = ctypes.c_int
+                for h_icon in self._win_hicons:
+                    u32.DestroyIcon(h_icon)
+            except Exception:
+                pass
+            self._win_hicons.clear()
         super().closeEvent(event)
