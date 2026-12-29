@@ -7,6 +7,7 @@ from matplotlib.axes import Axes
 from matplotlib.collections import PatchCollection
 from matplotlib.colors import to_hex, to_rgb
 from matplotlib.figure import Figure
+from matplotlib.offsetbox import AnchoredText
 from matplotlib.patches import Circle
 
 from .metrology import compute_bounded_kde, compute_histogram_edges, miles_lantuejoul_weights
@@ -79,6 +80,7 @@ def draw_annotated_image(
     show_circles: bool = True,
     show_centers: bool = True,
     preserve_view: bool = False,
+    dark_theme: bool = False,
 ) -> dict[str, object]:
     """Render the RGB (or preprocessed) image and overlay circles via PatchCollection.
 
@@ -177,6 +179,7 @@ def draw_annotated_image(
             parts.append(f"{manual_count} manual")
         title = " | ".join(parts)
 
+    ax.set_facecolor("#ffffff")
     if title:
         ax.set_title(title, fontsize=11, fontweight="bold")
     ax.set_xlabel("X (px)", fontsize=9)
@@ -256,9 +259,14 @@ def draw_distribution(
     title: str | None = None,
     compact_text: bool = False,
     roi_shape: tuple[int, int] | None = None,
+    dark_theme: bool = False,
 ) -> None:
     """Plot adaptive histogram (Bayesian Blocks / FD) and bounded KDE for Number and/or Volume."""
     ax.clear()
+    ax.set_facecolor("#ffffff")
+    for sp in ax.spines.values():
+        sp.set_visible(True)
+        sp.set_edgecolor("#000000")
 
     u = get_unit_spec(params.display_unit)
     f_unit = float(u["from_um"])
@@ -369,45 +377,49 @@ def draw_distribution(
     if mode in {"volume", "both"} and metrics.dv50_um is not None:
         ax.axvline(metrics.dv50_um * f_unit, color=vol_line, linestyle=":", linewidth=1.2, alpha=0.8)
 
+    # Use identical point inset from axes borders for both Metrics box and Legend
+    # so top/bottom/side edges align pixel-for-pixel across all window sizes and DPIs.
+    border_pts = 0.5 * legend_fs
     metrics_loc = str(params.plot_metrics_loc or "upper right")
-    metrics_pos = {
-        "upper right": (0.98, 0.97, "right", "top"),
-        "upper left": (0.02, 0.97, "left", "top"),
-        "lower right": (0.98, 0.03, "right", "bottom"),
-        "lower left": (0.02, 0.03, "left", "bottom"),
-    }
-    if metrics_loc in metrics_pos:
-        mx, my, mha, mva = metrics_pos[metrics_loc]
+    valid_locs = {"upper right", "upper left", "lower right", "lower left"}
+    if metrics_loc in valid_locs:
         textstr = format_metrics_box(metrics, dist_mode=mode, display_unit=params.display_unit)
-        props = dict(boxstyle="round,pad=0.45", facecolor="white", edgecolor="#cccccc", alpha=0.9)
-        ax.text(
-            mx,
-            my,
+        at = AnchoredText(
             textstr,
-            transform=ax.transAxes,
-            fontsize=box_fs,
-            verticalalignment=mva,
-            horizontalalignment=mha,
-            bbox=props,
+            loc=metrics_loc,
+            prop=dict(size=box_fs),
+            pad=0.45,
+            borderpad=border_pts / max(1.0, box_fs),
+            frameon=True,
         )
+        at.txt._text.set_multialignment("right" if "right" in metrics_loc else "left")
+        at.patch.set_boxstyle("round,pad=0.0,rounding_size=0.2")
+        at.patch.set_facecolor("white")
+        at.patch.set_edgecolor("#cccccc")
+        at.patch.set_alpha(0.9)
+        ax.add_artist(at)
 
+    legend_loc = str(params.plot_legend_loc or "upper left")
     if metrics.sample_size_warning:
-        # Avoid overlapping metrics box when placed in upper left
-        wx, wha = (0.98, "right") if metrics_loc == "upper left" else (0.02, "left")
-        ax.text(
-            wx,
-            0.97,
-            f"Warning: N={metrics.count} < {params.min_sample_warning}",
-            transform=ax.transAxes,
-            fontsize=legend_fs,
-            fontweight="bold",
-            color="#b71c1c",
-            verticalalignment="top",
-            horizontalalignment=wha,
-            bbox=dict(
-                boxstyle="round,pad=0.3", facecolor="#ffebee", edgecolor="#ef9a9a", alpha=0.9
-            ),
+        # Pick an unoccupied corner so the warning never overlaps Metrics box or Legend
+        occupied = {metrics_loc, legend_loc}
+        warn_loc = next(
+            (c for c in ("lower left", "lower right", "upper left", "upper right") if c not in occupied),
+            "lower left",
         )
+        at_warn = AnchoredText(
+            f"Warning: N={metrics.count} < {params.min_sample_warning}",
+            loc=warn_loc,
+            prop=dict(size=legend_fs, weight="bold", color="#b71c1c"),
+            pad=0.35,
+            borderpad=border_pts / max(1.0, legend_fs),
+            frameon=True,
+        )
+        at_warn.patch.set_boxstyle("round,pad=0.0,rounding_size=0.2")
+        at_warn.patch.set_facecolor("#ffebee")
+        at_warn.patch.set_edgecolor("#ef9a9a")
+        at_warn.patch.set_alpha(0.9)
+        ax.add_artist(at_warn)
 
     ax.set_xlim(left=0.0)
     ax.set_xlabel(f"Diameter ({sym})", fontsize=base_fs)
@@ -415,9 +427,13 @@ def draw_distribution(
     ax.tick_params(labelsize=tick_fs)
     ax.grid(True, linestyle="--", alpha=0.3)
 
-    legend_loc = str(params.plot_legend_loc or "lower right")
     if legend_loc != "none":
-        ax.legend(loc=legend_loc, fontsize=legend_fs, framealpha=0.85)
+        ax.legend(
+            loc=legend_loc,
+            fontsize=legend_fs,
+            framealpha=0.85,
+            borderaxespad=border_pts / max(1.0, legend_fs),
+        )
     if title is None:
         ax.set_title("Diameter distribution", fontsize=title_fs, fontweight="bold")
     elif title:

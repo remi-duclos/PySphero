@@ -10,8 +10,8 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction, QColor, QIcon, QPixmap
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QColor, QDragEnterEvent, QDropEvent, QIcon, QKeyEvent, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -78,114 +79,9 @@ from .autotune_dialog import AutoTuneConfigDialog, AutoTuneResultDialog
 from .batch_export_dialog import BatchExportDialog
 from .batch_worker import AutoTuneWorker, BatchWorker, SingleImageWorker
 from .canvas import InteractiveImageCanvas, PlotCanvas
+from .theme import build_qt_palette, build_stylesheet, color_swatch_icon, get_palette, svg_icon
 
-STYLESHEET = """
-QMainWindow {
-    background-color: #f4f6f9;
-}
-QToolBar {
-    background-color: #ffffff;
-    border-bottom: 1px solid #d9e0e8;
-    spacing: 6px;
-    padding: 4px 8px;
-}
-QGroupBox {
-    font-weight: bold;
-    color: #1f2d3d;
-    border: 1px solid #d5dce4;
-    border-radius: 6px;
-    margin-top: 10px;
-    padding-top: 8px;
-    background-color: #ffffff;
-}
-QGroupBox::title {
-    subcontrol-origin: margin;
-    left: 10px;
-    padding: 0 4px;
-}
-QPushButton {
-    background-color: #ffffff;
-    border: 1px solid #c3cdd9;
-    border-radius: 5px;
-    padding: 5px 10px;
-    color: #1f2d3d;
-}
-QPushButton:hover {
-    background-color: #eef3f8;
-    border-color: #8ea4bc;
-}
-QPushButton:checked {
-    background-color: #1976d2;
-    color: #ffffff;
-    border-color: #1565c0;
-}
-QPushButton#primaryBtn {
-    background-color: #1976d2;
-    color: #ffffff;
-    border: 1px solid #1565c0;
-    font-weight: bold;
-}
-QPushButton#primaryBtn:hover {
-    background-color: #1565c0;
-}
-QPushButton#exportBtn {
-    background-color: #2e7d32;
-    color: #ffffff;
-    border: 1px solid #1b5e20;
-    font-weight: bold;
-}
-QPushButton#exportBtn:hover {
-    background-color: #1b5e20;
-}
-QPushButton#autotuneBtn {
-    background-color: #00796b;
-    color: #ffffff;
-    border: 1px solid #004d40;
-    font-weight: bold;
-}
-QPushButton#autotuneBtn:hover {
-    background-color: #00695c;
-}
-QPushButton#autotuneBtn:disabled {
-    background-color: #b0bec5;
-    border-color: #90a4ae;
-    color: #eceff1;
-}
-QLabel#warningBanner {
-    background-color: #fff3e0;
-    border: 1px solid #ffb74d;
-    border-radius: 5px;
-    color: #b25000;
-    padding: 6px 10px;
-    font-weight: bold;
-}
-QLabel#summaryBanner {
-    background-color: #ffffff;
-    border: 1px solid #d5dce4;
-    border-radius: 5px;
-    color: #1f2d3d;
-    padding: 8px 12px;
-    font-family: "Segoe UI", sans-serif;
-}
-QTabWidget::pane {
-    border: 1px solid #d5dce4;
-    background: #ffffff;
-    border-radius: 4px;
-}
-QTableWidget {
-    background-color: #ffffff;
-    gridline-color: #e6ebf0;
-    alternate-background-color: #f8fafc;
-}
-QLabel:disabled, QCheckBox:disabled {
-    color: #9aa7b4;
-}
-QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
-    color: #9aa7b4;
-    background-color: #f1f4f8;
-    border: 1px solid #dfe5ec;
-}
-"""
+STYLESHEET = build_stylesheet(dark=False)
 
 
 def _fmt_val(val: float | None, decimals: int = 2, suffix: str = "") -> str:
@@ -266,8 +162,10 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"PySphero v{__version__} — Spherical Particle Size Analysis")
-        self.resize(1480, 900)
-        self.setStyleSheet(STYLESHEET)
+        self.resize(1500, 920)
+        self.setAcceptDrops(True)
+        self._dark_mode: bool = False
+        self.setStyleSheet(build_stylesheet(dark=False))
 
         # Application window icon (multi-size crisp QIcon + native Win32 HICON in showEvent)
         self._win_hicons: list[int] = []
@@ -299,6 +197,7 @@ class MainWindow(QMainWindow):
         self._prev_metrics: SizeMetrics | None = None
         self._overlay_artists: dict[str, object] | None = None
         self._tables_dirty: bool = False
+        self._pre_crop_margins: tuple[int, int, int, int] | None = None
 
         # Background worker for non-blocking single-image analysis
         self._analysis_worker: SingleImageWorker | None = None
@@ -335,8 +234,11 @@ class MainWindow(QMainWindow):
 
         self._build_toolbar()
         self._build_ui()
+        self.apply_theme(dark=False)
         self.setStatusBar(QStatusBar(self))
-        self.statusBar().showMessage("Ready — Open an image or folder to start.")
+        self.statusBar().showMessage(
+            "Ready — Drop an image/JSON anywhere, or press Ctrl+O to open a micrograph."
+        )
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -345,42 +247,58 @@ class MainWindow(QMainWindow):
     def _build_toolbar(self) -> None:
         tb = QToolBar("Main Actions", self)
         tb.setMovable(False)
+        tb.setIconSize(QSize(16, 16))
+        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.addToolBar(tb)
 
-        act_open = QAction("Open Image…", self)
-        act_open.setShortcut("Ctrl+O")
-        act_open.triggered.connect(self.open_image_dialog)
-        tb.addAction(act_open)
+        self.act_open = QAction("Open", self)
+        self.act_open.setShortcut("Ctrl+O")
+        self.act_open.setToolTip("Open a microscopy image (Ctrl+O)")
+        self.act_open.triggered.connect(self.open_image_dialog)
+        tb.addAction(self.act_open)
 
-        self.act_prev_img = QAction("◀ Previous", self)
+        self.act_prev_img = QAction("Prev", self)
+        self.act_prev_img.setToolTip("Previous image in folder (Left arrow)")
         self.act_prev_img.setEnabled(False)
         self.act_prev_img.triggered.connect(lambda: self._step_sibling(-1))
         tb.addAction(self.act_prev_img)
 
-        self.act_next_img = QAction("Next ▶", self)
+        self.act_next_img = QAction("Next", self)
+        self.act_next_img.setToolTip("Next image in folder (Right arrow)")
         self.act_next_img.setEnabled(False)
         self.act_next_img.triggered.connect(lambda: self._step_sibling(1))
         tb.addAction(self.act_next_img)
 
         tb.addSeparator()
 
-        act_load_params = QAction("Load Parameters JSON…", self)
-        act_load_params.triggered.connect(self.load_params_json_dialog)
-        tb.addAction(act_load_params)
+        self.act_load_params = QAction("Load parameters", self)
+        self.act_load_params.setToolTip("Load saved parameters JSON profile")
+        self.act_load_params.triggered.connect(self.load_params_json_dialog)
+        tb.addAction(self.act_load_params)
 
-        act_save_params = QAction("Save Parameters JSON…", self)
-        act_save_params.triggered.connect(self.save_params_json_dialog)
-        tb.addAction(act_save_params)
+        self.act_save_params = QAction("Save parameters", self)
+        self.act_save_params.setShortcut("Ctrl+S")
+        self.act_save_params.setToolTip("Save current parameters as JSON (Ctrl+S)")
+        self.act_save_params.triggered.connect(self.save_params_json_dialog)
+        tb.addAction(self.act_save_params)
 
-        tb.addSeparator()
+        # Expanding spacer pushes primary action cluster cleanly to the right
+        spacer = QWidget(self)
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        tb.addWidget(spacer)
 
         self.chk_auto_run = QCheckBox("Auto-recompute")
         self.chk_auto_run.setChecked(True)
         self.chk_auto_run.setToolTip("Automatically re-run detection after changing a parameter.")
         tb.addWidget(self.chk_auto_run)
 
-        self.btn_run = QPushButton("Analyze Now")
+        auto_gap = QWidget(self)
+        auto_gap.setFixedWidth(14)
+        tb.addWidget(auto_gap)
+
+        self.btn_run = QPushButton("Analyze")
         self.btn_run.setObjectName("primaryBtn")
+        self.btn_run.setToolTip("Run detection immediately with current parameters")
         self.btn_run.clicked.connect(self.run_analysis)
         tb.addWidget(self.btn_run)
 
@@ -388,16 +306,26 @@ class MainWindow(QMainWindow):
         self.btn_autotune.setObjectName("autotuneBtn")
         self.btn_autotune.setEnabled(False)
         self.btn_autotune.setToolTip(
-            "Automatically optimize preprocessing, engine, and detection parameters (Fast / Thorough / Complete)."
+            "Automatically optimize preprocessing, detection engine, and parameters (Ctrl+T)"
         )
         self.btn_autotune.clicked.connect(self.open_autotune_dialog)
         tb.addWidget(self.btn_autotune)
 
-        self.btn_export = QPushButton("Export Results (CSV + JSON + PNG)")
+        self.btn_export = QPushButton("Export…")
         self.btn_export.setObjectName("exportBtn")
         self.btn_export.setEnabled(False)
+        self.btn_export.setToolTip("Export CSV, JSON report, and 600 dpi PNG figures (Ctrl+E)")
         self.btn_export.clicked.connect(self.export_single_dialog)
         tb.addWidget(self.btn_export)
+
+        tb.addSeparator()
+
+        self.btn_theme = QPushButton("")
+        self.btn_theme.setObjectName("ghostBtn")
+        self.btn_theme.setFixedWidth(34)
+        self.btn_theme.setToolTip("Toggle Light / Dark theme")
+        self.btn_theme.clicked.connect(self.toggle_theme)
+        tb.addWidget(self.btn_theme)
 
     def _build_ui(self) -> None:
         central = QWidget(self)
@@ -416,7 +344,7 @@ class MainWindow(QMainWindow):
         # Right area: Visual / Metrics / Batch tabs
         self.main_tabs = QTabWidget(self)
         self.main_tabs.addTab(self._build_visual_tab(), "1. Visual Analysis")
-        self.main_tabs.addTab(self._build_metrics_tab(), "2. Metrics & Particles")
+        self.main_tabs.addTab(self._build_metrics_tab(), "2. Metrics && Particles")
         self.main_tabs.addTab(self._build_batch_tab(), "3. Batch Processing")
         self.main_tabs.currentChanged.connect(self._on_main_tab_changed)
         main_splitter.addWidget(self.main_tabs)
@@ -434,13 +362,12 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
 
         self.lbl_current_file = QLabel("No image loaded")
+        self.lbl_current_file.setObjectName("filePill")
         self.lbl_current_file.setWordWrap(True)
-        self.lbl_current_file.setStyleSheet(
-            "font-weight: bold; padding: 6px; background: #e8f0fe; border-radius: 4px; color: #1a237e;"
-        )
         layout.addWidget(self.lbl_current_file)
 
         param_tabs = QTabWidget(self)
+        param_tabs.setObjectName("sidebarTabs")
         param_tabs.addTab(self._wrap_scroll(self._build_scale_roi_panel()), "Scale")
         param_tabs.addTab(self._wrap_scroll(self._build_preproc_panel()), "Preproc.")
         param_tabs.addTab(self._wrap_scroll(self._build_detection_panel()), "Detection")
@@ -527,6 +454,9 @@ class MainWindow(QMainWindow):
         self.spn_crop_bottom = self._make_int_spin(0, 10000, 0, " px")
         self.spn_crop_left = self._make_int_spin(0, 10000, 0, " px")
         self.spn_crop_right = self._make_int_spin(0, 10000, 0, " px")
+        for spn_c in (self.spn_crop_top, self.spn_crop_bottom, self.spn_crop_left, self.spn_crop_right):
+            spn_c.valueChanged.disconnect(self._schedule_recompute)
+            spn_c.valueChanged.connect(self._on_crop_spin_changed)
         self.spn_crop_bottom.setToolTip(
             "Useful for cropping out SEM/TEM data bars or microscope scale banners at the bottom."
         )
@@ -536,9 +466,18 @@ class MainWindow(QMainWindow):
         form_roi.addRow("Crop left:", self.spn_crop_left)
         form_roi.addRow("Crop right:", self.spn_crop_right)
 
-        btn_reset_roi = QPushButton("Reset ROI (Full Image)")
+        roi_btns = QHBoxLayout()
+        self.btn_select_roi = QPushButton("Crop on Image")
+        self.btn_select_roi.setToolTip(
+            "Drag the 4 side bars directly on the full image to adjust the cropped ROI."
+        )
+        self.btn_select_roi.clicked.connect(lambda: self._set_canvas_mode("crop"))
+        btn_reset_roi = QPushButton("Reset ROI")
+        btn_reset_roi.setToolTip("Restore the full uncropped image.")
         btn_reset_roi.clicked.connect(self._reset_roi)
-        form_roi.addRow(btn_reset_roi)
+        roi_btns.addWidget(self.btn_select_roi)
+        roi_btns.addWidget(btn_reset_roi)
+        form_roi.addRow(roi_btns)
 
         vbox.addWidget(grp_roi)
         vbox.addStretch(1)
@@ -560,7 +499,7 @@ class MainWindow(QMainWindow):
         vbox.addLayout(top_row)
 
         # Group 1: Channel & Background
-        grp_bg = QGroupBox("Channel & Background Correction")
+        grp_bg = QGroupBox("Channel && Background Correction")
         fb = QFormLayout(grp_bg)
 
         self.cmb_channel = QComboBox()
@@ -596,7 +535,7 @@ class MainWindow(QMainWindow):
         vbox.addWidget(grp_bg)
 
         # Group 2: Contrast & Gamma
-        grp_con = QGroupBox("Contrast Stretch, Gamma & CLAHE")
+        grp_con = QGroupBox("Contrast Stretch, Gamma && CLAHE")
         fc = QFormLayout(grp_con)
 
         self.chk_stretch = QCheckBox("Percentile contrast stretching")
@@ -649,7 +588,7 @@ class MainWindow(QMainWindow):
         vbox.addWidget(grp_con)
 
         # Group 3: Denoising & Edge Sharpening
-        grp_den = QGroupBox("Denoising & Edge Sharpening")
+        grp_den = QGroupBox("Denoising && Edge Sharpening")
         fd = QFormLayout(grp_den)
 
         self.cmb_blur = QComboBox()
@@ -715,7 +654,7 @@ class MainWindow(QMainWindow):
         w = QWidget()
         vbox = QVBoxLayout(w)
 
-        grp_engine = QGroupBox("Detection Engine & Size Bounds")
+        grp_engine = QGroupBox("Detection Engine && Size Bounds")
         form_e = QFormLayout(grp_engine)
 
         self.cmb_detector = QComboBox()
@@ -926,7 +865,7 @@ class MainWindow(QMainWindow):
         vbox.addWidget(self.detector_stack)
 
         # Shared post-filtering & sub-pixel refinement
-        grp_post = QGroupBox("Post-Filtering & Sub-Pixel Refinement")
+        grp_post = QGroupBox("Post-Filtering && Sub-Pixel Refinement")
         fp = QFormLayout(grp_post)
 
         self.chk_radial_ref = QCheckBox("Sub-pixel radial edge refinement")
@@ -985,7 +924,7 @@ class MainWindow(QMainWindow):
         w = QWidget()
         vbox = QVBoxLayout(w)
 
-        grp_met = QGroupBox("Distribution & KDE")
+        grp_met = QGroupBox("Distribution && KDE")
         fm = QFormLayout(grp_met)
         fm.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
@@ -1059,9 +998,11 @@ class MainWindow(QMainWindow):
 
         color_row = QHBoxLayout()
         self.btn_color_num = QPushButton("Number")
+        self.btn_color_num.setProperty("swatch", True)
         self.btn_color_num.setToolTip("Histogram and KDE color for the Number distribution.")
         self.btn_color_num.clicked.connect(lambda: self._pick_plot_color("number"))
         self.btn_color_vol = QPushButton("Volume")
+        self.btn_color_vol.setProperty("swatch", True)
         self.btn_color_vol.setToolTip("Histogram and KDE color for the Volume (d³) distribution.")
         self.btn_color_vol.clicked.connect(lambda: self._pick_plot_color("volume"))
         self._refresh_plot_color_buttons()
@@ -1070,9 +1011,9 @@ class MainWindow(QMainWindow):
         fps.addRow("Curve colors:", color_row)
 
         self.cmb_legend_loc = QComboBox()
-        self.cmb_legend_loc.addItem("Lower right", "lower right")
-        self.cmb_legend_loc.addItem("Upper right", "upper right")
         self.cmb_legend_loc.addItem("Upper left", "upper left")
+        self.cmb_legend_loc.addItem("Upper right", "upper right")
+        self.cmb_legend_loc.addItem("Lower right", "lower right")
         self.cmb_legend_loc.addItem("Lower left", "lower left")
         self.cmb_legend_loc.addItem("Best (auto)", "best")
         self.cmb_legend_loc.addItem("Hidden", "none")
@@ -1103,55 +1044,93 @@ class MainWindow(QMainWindow):
         vbox.setContentsMargins(6, 6, 6, 6)
         vbox.setSpacing(6)
 
-        # Interactive image editing toolbar
+        # Interactive image editing toolbar (segmented pill group)
         edit_bar = QHBoxLayout()
-        self.btn_mode_view = QPushButton("Navigate (Zoom/Pan)")
-        self.btn_mode_calib = QPushButton("Calibrate Scale (2 clicks)")
-        self.btn_mode_del = QPushButton("Delete Particle (click)")
-        self.btn_mode_add = QPushButton("Add Sphere (click+drag)")
+        edit_bar.setSpacing(8)
+        pill_frame = QFrame(self)
+        pill_frame.setObjectName("modePillContainer")
+        pill_layout = QHBoxLayout(pill_frame)
+        pill_layout.setContentsMargins(3, 3, 3, 3)
+        pill_layout.setSpacing(3)
+
+        self.btn_mode_view = QPushButton("Navigate")
+        self.btn_mode_view.setToolTip("Navigate mode: zoom or pan the micrograph.")
+        self.btn_mode_calib = QPushButton("Calibrate")
+        self.btn_mode_calib.setToolTip("Calibrate spatial scale by clicking 2 endpoints of a scale bar.")
+        self.btn_mode_crop = QPushButton("Crop ROI")
+        self.btn_mode_crop.setToolTip("Drag the 4 side bars on the full image to crop the active ROI.")
+        self.btn_mode_del = QPushButton("Delete")
+        self.btn_mode_del.setToolTip("Click near any false positive circle to remove it.")
+        self.btn_mode_add = QPushButton("Add Sphere")
+        self.btn_mode_add.setToolTip("Click at a sphere center and drag outward to add it manually.")
 
         self.mode_group = QButtonGroup(self)
         self.mode_group.setExclusive(True)
         for btn, mode in [
             (self.btn_mode_view, "view"),
             (self.btn_mode_calib, "calibrate"),
+            (self.btn_mode_crop, "crop"),
             (self.btn_mode_del, "delete"),
             (self.btn_mode_add, "add"),
         ]:
             btn.setCheckable(True)
+            btn.setProperty("segmented", True)
             self.mode_group.addButton(btn)
             btn.clicked.connect(lambda _checked=False, m=mode: self._set_canvas_mode(m))
-            edit_bar.addWidget(btn)
+            pill_layout.addWidget(btn)
         self.btn_mode_view.setChecked(True)
+        edit_bar.addWidget(pill_frame)
 
         self.btn_reset_edits = QPushButton("Reset Edits")
+        self.btn_reset_edits.setObjectName("ghostBtn")
+        self.btn_reset_edits.setToolTip("Discard manual additions/deletions and re-run detection.")
         self.btn_reset_edits.clicked.connect(self.run_analysis)
         edit_bar.addWidget(self.btn_reset_edits)
+
+        self.btn_apply_crop = QPushButton("Apply Crop")
+        self.btn_apply_crop.setObjectName("primaryBtn")
+        self.btn_apply_crop.setToolTip("Apply the 4 crop bars and re-run detection (Enter).")
+        self.btn_apply_crop.setVisible(False)
+        self.btn_apply_crop.clicked.connect(self._apply_crop_mode)
+        edit_bar.addWidget(self.btn_apply_crop)
+
+        self.btn_cancel_crop = QPushButton("Cancel")
+        self.btn_cancel_crop.setObjectName("ghostBtn")
+        self.btn_cancel_crop.setToolTip("Discard crop bar changes and restore previous ROI (Esc).")
+        self.btn_cancel_crop.setVisible(False)
+        self.btn_cancel_crop.clicked.connect(self._cancel_crop_mode)
+        edit_bar.addWidget(self.btn_cancel_crop)
         edit_bar.addStretch(1)
 
-        self.lbl_mode_hint = QLabel("Navigate mode: use the Matplotlib toolbar to zoom or pan.")
-        self.lbl_mode_hint.setStyleSheet("color: #455a64; font-style: italic;")
+        self.lbl_mode_hint = QLabel("Navigate mode  •  Press Space to toggle circles")
+        self.lbl_mode_hint.setObjectName("modeHint")
         edit_bar.addWidget(self.lbl_mode_hint)
         vbox.addLayout(edit_bar)
 
-        # Circle overlay style toolbar (color, opacity, linewidth, centers)
-        style_bar = QHBoxLayout()
+        # Circle overlay style strip (neutral swatch buttons + sleek slider)
+        style_frame = QFrame(self)
+        style_frame.setObjectName("styleStrip")
+        style_bar = QHBoxLayout(style_frame)
+        style_bar.setContentsMargins(8, 3, 8, 3)
         style_bar.setSpacing(8)
-        lbl_style = QLabel("Circle style:")
-        lbl_style.setStyleSheet("font-weight: bold; color: #37474f;")
+        lbl_style = QLabel("Overlay:")
+        lbl_style.setStyleSheet("font-weight: 600;")
         style_bar.addWidget(lbl_style)
 
         self.btn_color_valid = QPushButton("Valid")
+        self.btn_color_valid.setProperty("swatch", True)
         self.btn_color_valid.setToolTip("Outline color for valid detected spheres.")
         self.btn_color_valid.clicked.connect(lambda: self._pick_circle_color("valid"))
         style_bar.addWidget(self.btn_color_valid)
 
         self.btn_color_border = QPushButton("Border")
+        self.btn_color_border.setProperty("swatch", True)
         self.btn_color_border.setToolTip("Dashed outline color for border-excluded spheres.")
         self.btn_color_border.clicked.connect(lambda: self._pick_circle_color("border"))
         style_bar.addWidget(self.btn_color_border)
 
         self.btn_color_manual = QPushButton("Manual")
+        self.btn_color_manual.setProperty("swatch", True)
         self.btn_color_manual.setToolTip("Outline color for manually added spheres.")
         self.btn_color_manual.clicked.connect(lambda: self._pick_circle_color("manual"))
         style_bar.addWidget(self.btn_color_manual)
@@ -1162,7 +1141,7 @@ class MainWindow(QMainWindow):
         self.sld_circle_alpha = QSlider(Qt.Orientation.Horizontal)
         self.sld_circle_alpha.setRange(5, 100)
         self.sld_circle_alpha.setValue(88)
-        self.sld_circle_alpha.setFixedWidth(95)
+        self.sld_circle_alpha.setFixedWidth(90)
         self.sld_circle_alpha.setToolTip("Circle stroke opacity (5% to 100%).")
         self.sld_circle_alpha.valueChanged.connect(self._on_alpha_slider_changed)
         style_bar.addWidget(self.sld_circle_alpha)
@@ -1172,25 +1151,25 @@ class MainWindow(QMainWindow):
         self.spn_circle_alpha.setDecimals(2)
         self.spn_circle_alpha.setSingleStep(0.05)
         self.spn_circle_alpha.setValue(0.88)
-        self.spn_circle_alpha.setFixedWidth(68)
+        self.spn_circle_alpha.setFixedWidth(74)
         self.spn_circle_alpha.valueChanged.connect(self._on_alpha_spin_changed)
         style_bar.addWidget(self.spn_circle_alpha)
 
-        style_bar.addWidget(QLabel("Linewidth:"))
+        style_bar.addWidget(QLabel("Width:"))
         self.spn_circle_lw = QDoubleSpinBox()
         self.spn_circle_lw.setRange(0.3, 8.0)
         self.spn_circle_lw.setDecimals(1)
         self.spn_circle_lw.setSingleStep(0.2)
         self.spn_circle_lw.setValue(1.5)
         self.spn_circle_lw.setSuffix(" pt")
-        self.spn_circle_lw.setFixedWidth(78)
+        self.spn_circle_lw.setFixedWidth(82)
         self.spn_circle_lw.setToolTip("Circle outline thickness in points.")
         self.spn_circle_lw.valueChanged.connect(self._schedule_style_update)
         style_bar.addWidget(self.spn_circle_lw)
 
         self.chk_show_circles = QCheckBox("Circles")
         self.chk_show_circles.setChecked(True)
-        self.chk_show_circles.setToolTip("Show or hide detected sphere circle outlines.")
+        self.chk_show_circles.setToolTip("Show or hide detected sphere circle outlines (shortcut: Space).")
         self.chk_show_circles.stateChanged.connect(self._apply_circle_style_fast)
         style_bar.addWidget(self.chk_show_circles)
 
@@ -1200,11 +1179,13 @@ class MainWindow(QMainWindow):
         self.chk_show_centers.stateChanged.connect(self._apply_circle_style_fast)
         style_bar.addWidget(self.chk_show_centers)
 
-        btn_reset_style = QPushButton("Default Style")
-        btn_reset_style.clicked.connect(self._reset_circle_style)
-        style_bar.addWidget(btn_reset_style)
+        self.btn_reset_style = QPushButton("Reset")
+        self.btn_reset_style.setObjectName("ghostBtn")
+        self.btn_reset_style.setToolTip("Restore default circle colors, opacity, and linewidth.")
+        self.btn_reset_style.clicked.connect(self._reset_circle_style)
+        style_bar.addWidget(self.btn_reset_style)
         style_bar.addStretch(1)
-        vbox.addLayout(style_bar)
+        vbox.addWidget(style_frame)
 
         # Warning banner (low N or analysis warnings)
         self.lbl_warning = QLabel("")
@@ -1215,28 +1196,37 @@ class MainWindow(QMainWindow):
 
         # Centered filename header above both plots
         self.lbl_visual_filename = QLabel("No image loaded")
+        self.lbl_visual_filename.setObjectName("visualFilename")
         self.lbl_visual_filename.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_visual_filename.setStyleSheet(
-            "font-weight: bold; font-size: 13px; color: #1f2d3d; padding: 2px 6px;"
-        )
         vbox.addWidget(self.lbl_visual_filename)
 
-        # Splitter: Annotated Image + QC Table | Size Distribution (top-aligned)
-        vis_splitter = QSplitter(Qt.Orientation.Horizontal)
+        # Stacked view: Page 0 = Welcome / Dropzone Empty State, Page 1 = Live Analysis Splitter
+        self.visual_stack = QStackedWidget(self)
+        self.visual_stack.addWidget(self._build_welcome_panel())
 
-        left_vis = QWidget(self)
-        left_vis_layout = QVBoxLayout(left_vis)
+        # Splitter: Annotated Image + QC Table | Size Distribution (top-aligned)
+        self._vis_splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        self._left_vis = QWidget(self)
+        self._left_vis.installEventFilter(self)
+        left_vis_layout = QVBoxLayout(self._left_vis)
         left_vis_layout.setContentsMargins(0, 0, 0, 0)
-        left_vis_layout.setSpacing(4)
+        left_vis_layout.setSpacing(0)
 
         self.image_canvas = InteractiveImageCanvas(self)
         self.image_canvas.calibration_point_added.connect(self._on_calib_points_changed)
         self.image_canvas.calibration_completed.connect(self._on_calibration_completed)
+        self.image_canvas.crop_margins_changed.connect(self._on_crop_margins_changed)
         self.image_canvas.delete_particle_requested.connect(self._on_delete_particle)
         self.image_canvas.add_particle_requested.connect(self._on_add_particle)
-        left_vis_layout.addWidget(self.image_canvas, stretch=1)
+        left_vis_layout.addWidget(self.image_canvas, stretch=0)
 
-        # Compact Detection & Quality Control table directly below the image
+        # Compact Detection & Quality Control table snapped directly below & centered with the image
+        self._qc_row_widget = QWidget(self)
+        self._qc_row_layout = QHBoxLayout(self._qc_row_widget)
+        self._qc_row_layout.setContentsMargins(0, 0, 0, 0)
+        self._qc_row_layout.setSpacing(0)
+
         self.tbl_visual_qc = QTableWidget(2, 5, self)
         qc_headers = [
             ("Valid Spheres (N)", "Spheres included in size distribution statistics."),
@@ -1262,23 +1252,106 @@ class MainWindow(QMainWindow):
         self.tbl_visual_qc.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tbl_visual_qc.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self._set_visual_qc_rows(["—"] * 5, ["—"] * 5)
-        left_vis_layout.addWidget(self.tbl_visual_qc, stretch=0)
+        self._qc_row_layout.addWidget(self.tbl_visual_qc)
+        left_vis_layout.addWidget(self._qc_row_widget, stretch=0)
+        left_vis_layout.addStretch(1)
 
         self.dist_canvas = PlotCanvas(self, top_margin=0.98)
 
-        vis_splitter.addWidget(left_vis)
-        vis_splitter.addWidget(self.dist_canvas)
-        vis_splitter.setSizes([560, 500])
-        vbox.addWidget(vis_splitter, stretch=1)
+        self._vis_splitter.addWidget(self._left_vis)
+        self._vis_splitter.addWidget(self.dist_canvas)
+        self._vis_splitter.setSizes([560, 500])
+        self._vis_splitter.splitterMoved.connect(lambda *_: self._update_image_canvas_height())
+        self.visual_stack.addWidget(self._vis_splitter)
+        self.visual_stack.setCurrentIndex(0)
+        vbox.addWidget(self.visual_stack, stretch=1)
 
-        # Compact live summary banner (with prev. comparison)
-        self.lbl_summary = QLabel("Open an image (Ctrl+O) to start the analysis.")
+        # Compact live summary banner
+        self.lbl_summary = QLabel("Open an image (Ctrl+O) or drop a micrograph to start the analysis.")
         self.lbl_summary.setObjectName("summaryBanner")
         self.lbl_summary.setWordWrap(True)
         self.lbl_summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         vbox.addWidget(self.lbl_summary)
 
         return w
+
+    def _build_welcome_panel(self) -> QWidget:
+        """Polished empty-state welcome & drag-and-drop card shown before opening an image."""
+        page = QWidget(self)
+        outer = QVBoxLayout(page)
+        outer.addStretch(1)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+
+        card = QFrame(page)
+        card.setObjectName("welcomeCard")
+        card.setMaximumWidth(520)
+        cv_l = QVBoxLayout(card)
+        cv_l.setSpacing(12)
+        cv_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        logo_path = get_asset_path("pysphero_logo.png")
+        if logo_path.exists():
+            pm = QPixmap(str(logo_path)).scaled(
+                84, 84, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            lbl_logo = QLabel()
+            lbl_logo.setPixmap(pm)
+            lbl_logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            cv_l.addWidget(lbl_logo)
+
+        lbl_title = QLabel(f"PySphero v{__version__}")
+        lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_title.setStyleSheet("font-size: 16pt; font-weight: 700;")
+        cv_l.addWidget(lbl_title)
+
+        lbl_sub = QLabel(
+            "Drag & drop any optical, SEM, or TEM micrograph (or a saved JSON profile) "
+            "anywhere in this window, or open an image to begin."
+        )
+        lbl_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_sub.setWordWrap(True)
+        lbl_sub.setObjectName("modeHint")
+        cv_l.addWidget(lbl_sub)
+
+        btn_open_big = QPushButton("Open Micrograph…  (Ctrl+O)")
+        btn_open_big.setObjectName("primaryBtn")
+        btn_open_big.setMinimumHeight(34)
+        btn_open_big.clicked.connect(self.open_image_dialog)
+        cv_l.addWidget(btn_open_big)
+
+        # Quick-launch buttons for bundled real example micrographs (if present)
+        examples_dir = Path(__file__).resolve().parent.parent.parent / "examples"
+        om_ex = examples_dir / "OM_emulsion_droplets.bmp"
+        sem_ex = examples_dir / "SEM_capsules.png"
+        if om_ex.exists() or sem_ex.exists():
+            ex_row = QHBoxLayout()
+            ex_row.setSpacing(8)
+            if om_ex.exists():
+                b_om = QPushButton("Try OM Example")
+                b_om.setToolTip("Load examples/OM_emulsion_droplets.bmp")
+                b_om.clicked.connect(lambda: self.load_image_from_path(om_ex))
+                ex_row.addWidget(b_om)
+            if sem_ex.exists():
+                b_sem = QPushButton("Try SEM Example")
+                b_sem.setToolTip("Load examples/SEM_capsules.png")
+                b_sem.clicked.connect(lambda: self.load_image_from_path(sem_ex))
+                ex_row.addWidget(b_sem)
+            cv_l.addLayout(ex_row)
+
+        lbl_keys = QLabel(
+            "Shortcuts:  Ctrl+O Open  •  Ctrl+T Auto-Tune  •  Space Toggle Circles  •  ← / → Navigate"
+        )
+        lbl_keys.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_keys.setStyleSheet("font-size: 8pt; opacity: 0.8;")
+        cv_l.addWidget(lbl_keys)
+
+        row.addWidget(card)
+        row.addStretch(1)
+        outer.addLayout(row)
+        outer.addStretch(1)
+        return page
 
     # --- Main Tab 2: Metrics & Particles ---
     def _build_metrics_tab(self) -> QWidget:
@@ -1332,16 +1405,16 @@ class MainWindow(QMainWindow):
         vbox.setSpacing(8)
 
         top_bar = QHBoxLayout()
-        btn_choose_dir = QPushButton("Select Image Folder…")
-        btn_choose_dir.clicked.connect(self.choose_batch_folder)
-        top_bar.addWidget(btn_choose_dir)
+        self.btn_choose_batch_dir = QPushButton("Select Image Folder…")
+        self.btn_choose_batch_dir.clicked.connect(self.choose_batch_folder)
+        top_bar.addWidget(self.btn_choose_batch_dir)
 
         self.chk_batch_recursive = QCheckBox("Include subfolders")
         self.chk_batch_recursive.stateChanged.connect(self._refresh_batch_file_list)
         top_bar.addWidget(self.chk_batch_recursive)
 
         self.lbl_batch_folder = QLabel("No folder selected")
-        self.lbl_batch_folder.setStyleSheet("color: #37474f; font-weight: bold;")
+        self.lbl_batch_folder.setStyleSheet("font-weight: 600;")
         top_bar.addWidget(self.lbl_batch_folder, stretch=1)
 
         self.btn_run_batch = QPushButton("Run Batch (Current Parameters)")
@@ -1373,7 +1446,7 @@ class MainWindow(QMainWindow):
         lv = QVBoxLayout(left_box)
         lv.setContentsMargins(0, 0, 0, 0)
         lbl_hint = QLabel("Double-click any row to inspect that image in the Visual Analysis tab:")
-        lbl_hint.setStyleSheet("color: #546e7a; font-size: 11px;")
+        lbl_hint.setObjectName("modeHint")
         lv.addWidget(lbl_hint)
 
         self.tbl_batch = QTableWidget(0, 10)
@@ -1726,7 +1799,28 @@ class MainWindow(QMainWindow):
         self.spn_crop_left.setValue(0)
         self.spn_crop_right.setValue(0)
         self._suppress_signals = False
+        if self.image_canvas.mode == "crop" and self._image_rgb is not None:
+            fh, fw = self._image_rgb.shape[:2]
+            self.image_canvas.set_crop_overlay(fh, fw, 0, 0, 0, 0)
+            self.statusBar().showMessage(f"Crop ROI reset to full image ({fw}×{fh} px).")
+            return
         self.run_analysis()
+
+    def _on_crop_spin_changed(self) -> None:
+        if self._suppress_signals or self._image_rgb is None:
+            return
+        if self.image_canvas.mode == "crop":
+            fh, fw = self._image_rgb.shape[:2]
+            self.image_canvas.set_crop_overlay(
+                fh,
+                fw,
+                int(self.spn_crop_top.value()),
+                int(self.spn_crop_bottom.value()),
+                int(self.spn_crop_left.value()),
+                int(self.spn_crop_right.value()),
+            )
+            return
+        self._schedule_recompute()
 
     def _reset_preprocessing(self) -> None:
         self._suppress_signals = True
@@ -1799,6 +1893,7 @@ class MainWindow(QMainWindow):
         h, w = img_rgb.shape[:2]
         self.lbl_current_file.setText(f"{path.name}  ({w}×{h} px)")
         self.lbl_visual_filename.setText(path.name)
+        self.visual_stack.setCurrentIndex(1)
         self.btn_export.setEnabled(True)
         self.btn_autotune.setEnabled(True)
         self.run_analysis()
@@ -2013,6 +2108,31 @@ class MainWindow(QMainWindow):
         return params
 
     def _redraw_image_only(self, preserve_view: bool = True) -> None:
+        if self.image_canvas.mode == "crop" and self._image_rgb is not None:
+            fh, fw = self._image_rgb.shape[:2]
+            self._overlay_artists = draw_annotated_image(
+                self.image_canvas.ax,
+                self._image_rgb,
+                [],
+                exclude_border=False,
+                title="",
+                preserve_view=preserve_view,
+            )
+            self.image_canvas.ax.set_anchor("N")
+            self.image_canvas.set_home_bounds(fw, fh, reset_history=not preserve_view)
+            self.image_canvas.set_crop_overlay(
+                fh,
+                fw,
+                int(self.spn_crop_top.value()),
+                int(self.spn_crop_bottom.value()),
+                int(self.spn_crop_left.value()),
+                int(self.spn_crop_right.value()),
+            )
+            self._update_image_canvas_height()
+            QTimer.singleShot(0, self._update_image_canvas_height)
+            self.image_canvas.refresh()
+            return
+
         if self._current_result is None or self._roi_rgb is None:
             return
         params = self._sync_display_params()
@@ -2033,12 +2153,66 @@ class MainWindow(QMainWindow):
             show_circles=params.show_circles,
             show_centers=params.show_centers,
             preserve_view=preserve_view,
+            dark_theme=self._dark_mode,
         )
-        # Pin image top flush with distribution plot top
+        # Pin image top flush with distribution plot top & snap QC table directly below image
         self.image_canvas.ax.set_anchor("N")
         roi_h, roi_w = self._roi_rgb.shape[:2]
         self.image_canvas.set_home_bounds(roi_w, roi_h, reset_history=not preserve_view)
+        self._update_image_canvas_height()
+        QTimer.singleShot(0, self._update_image_canvas_height)
         self.image_canvas.refresh()
+
+    def _update_image_canvas_height(self) -> None:
+        """Size image_canvas tightly to the micrograph's aspect ratio and center the QC table directly below it."""
+        display_img = (
+            self._image_rgb
+            if (self.image_canvas.mode == "crop" and self._image_rgb is not None)
+            else self._roi_rgb
+        )
+        if display_img is None or not hasattr(self, "_left_vis"):
+            return
+        avail_w = self._left_vis.width()
+        avail_h = self._left_vis.height()
+        if avail_w < 80 or avail_h < 180:
+            return
+        roi_h, roi_w = display_img.shape[:2]
+        if roi_w <= 0 or roi_h <= 0:
+            return
+
+        tb_h = max(24, self.image_canvas.toolbar.height() or self.image_canvas.toolbar.sizeHint().height())
+        qc_h = self.tbl_visual_qc.height() or 84
+        max_canvas_h = max(210, avail_h - qc_h - 2)
+
+        # Axes horizontal span is [0.09, 0.98] -> width = 0.89 * avail_w, center = 0.535 * avail_w
+        ax_w = 0.89 * float(avail_w)
+        img_h_px = ax_w * (float(roi_h) / float(roi_w))
+        bottom_margin = min(0.20, max(0.085, 38.0 / max(180.0, img_h_px + 40.0)))
+        ax_h_frac = max(0.68, 0.98 - bottom_margin)
+        ideal_fig_h = int(math.ceil(img_h_px / ax_h_frac))
+        target_h = max(210, min(tb_h + ideal_fig_h, max_canvas_h))
+
+        self.image_canvas.figure.subplots_adjust(
+            left=0.09, right=0.98, top=0.98, bottom=bottom_margin
+        )
+        if abs(self.image_canvas.height() - target_h) > 2 or self.image_canvas.maximumHeight() != target_h:
+            self.image_canvas.setFixedHeight(target_h)
+            self.image_canvas.refresh()
+
+        # Align & center the QC table horizontally with the rendered micrograph
+        fig_h_actual = max(120.0, float(target_h - tb_h))
+        ax_h_actual = ax_h_frac * fig_h_actual
+        drawn_w = min(ax_w, ax_h_actual * (float(roi_w) / float(roi_h)))
+        center_x = 0.535 * float(avail_w)
+        tbl_w = min(float(avail_w) - 4.0, max(drawn_w, min(ax_w, 550.0)))
+        pad_left = int(round(max(0.0, min(float(avail_w) - tbl_w, center_x - 0.5 * tbl_w))))
+        pad_right = int(round(max(0.0, float(avail_w) - pad_left - tbl_w)))
+        self._qc_row_layout.setContentsMargins(pad_left, 0, pad_right, 0)
+
+    def eventFilter(self, watched, event) -> bool:  # type: ignore[override]
+        if watched is getattr(self, "_left_vis", None) and event.type() == QEvent.Type.Resize:
+            self._update_image_canvas_height()
+        return super().eventFilter(watched, event)
 
     def _redraw_distribution_only(self) -> None:
         if self._current_result is None:
@@ -2070,6 +2244,7 @@ class MainWindow(QMainWindow):
             title="",
             compact_text=True,
             roi_shape=roi_shape,
+            dark_theme=self._dark_mode,
         )
         self.dist_canvas.reset_nav_history()
         self.dist_canvas.refresh()
@@ -2085,8 +2260,14 @@ class MainWindow(QMainWindow):
         self._redraw_image_only(preserve_view=preserve_view)
         self._redraw_distribution_only()
 
-    def _set_visual_qc_rows(self, curr_vals: list[str], prev_vals: list[str]) -> None:
-        """Populate the compact Detection & Quality Control table below the image."""
+    def _set_visual_qc_rows(
+        self,
+        curr_vals: list[str],
+        prev_vals: list[str],
+        curr_metrics: SizeMetrics | None = None,
+    ) -> None:
+        """Populate the compact Detection & Quality Control table below the image with semantic badges."""
+        pal = get_palette(self._dark_mode)
         for row_idx, vals in enumerate((curr_vals, prev_vals)):
             for col_idx, txt in enumerate(vals):
                 item = QTableWidgetItem(txt)
@@ -2095,8 +2276,26 @@ class MainWindow(QMainWindow):
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
+                    # Subtle semantic traffic-light coloring on Alignment (A), Coverage (C), Quality (Q)
+                    if curr_metrics is not None and txt != "—":
+                        if col_idx == 2 and curr_metrics.quality_alignment is not None:
+                            av = curr_metrics.quality_alignment
+                            col_hex = (
+                                pal.success if av >= 0.80 else (pal.warning_text if av >= 0.65 else pal.danger_text)
+                            )
+                            item.setForeground(QColor(col_hex))
+                        elif col_idx == 3 and curr_metrics.quality_coverage is not None:
+                            cv_v = curr_metrics.quality_coverage
+                            col_hex = (
+                                pal.success if cv_v >= 0.80 else (pal.warning_text if cv_v >= 0.60 else pal.danger_text)
+                            )
+                            item.setForeground(QColor(col_hex))
+                        elif col_idx == 4 and curr_metrics.quality_score is not None:
+                            qv = curr_metrics.quality_score
+                            col_hex = pal.success if qv > 0.0 else pal.danger_text
+                            item.setForeground(QColor(col_hex))
                 else:
-                    item.setForeground(QColor("#607d8b"))
+                    item.setForeground(QColor(pal.text_muted))
                 self.tbl_visual_qc.setItem(row_idx, col_idx, item)
 
     def _update_summary_and_warnings(self) -> None:
@@ -2130,7 +2329,7 @@ class MainWindow(QMainWindow):
             if prev is not None
             else ["—"] * 5
         )
-        self._set_visual_qc_rows(curr_qc, prev_qc)
+        self._set_visual_qc_rows(curr_qc, prev_qc, curr_metrics=m)
 
         warn_lines = list(self._current_result.warnings)
         if m.sample_size_warning and m.warning_message:
@@ -2244,7 +2443,12 @@ class MainWindow(QMainWindow):
                 QTableWidgetItem("Yes" if p.excluded_border else "No"),
                 QTableWidgetItem(p.source),
             ]
+            pal = get_palette(self._dark_mode)
             for c_idx, item in enumerate(row_items):
+                if item.text() == "—":
+                    item.setForeground(QColor(pal.text_muted))
+                if c_idx in (0, 1, 2, 3, 4, 5, 6, 7, 8):
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.tbl_particles.setItem(r_idx, c_idx, item)
         self.tbl_particles.setSortingEnabled(True)
         self.tbl_particles.sortItems(0, Qt.SortOrder.AscendingOrder)
@@ -2253,15 +2457,11 @@ class MainWindow(QMainWindow):
     # Circle Overlay Style (Color, Opacity, Linewidth)
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _style_color_button(btn: QPushButton, hex_color: str) -> None:
-        qcol = QColor(hex_color)
-        luminance = 0.299 * qcol.red() + 0.587 * qcol.green() + 0.114 * qcol.blue()
-        text_color = "#111111" if luminance > 150 else "#ffffff"
-        btn.setStyleSheet(
-            f"QPushButton {{ background-color: {hex_color}; color: {text_color}; "
-            "border: 1px solid #607d8b; border-radius: 5px; padding: 4px 10px; font-weight: bold; }}"
-        )
+    def _style_color_button(self, btn: QPushButton, hex_color: str) -> None:
+        pal = get_palette(self._dark_mode)
+        btn.setIcon(color_swatch_icon(hex_color, border_color=pal.border_strong, size=12))
+        btn.setIconSize(QSize(12, 12))
+        btn.setStyleSheet("")
 
     def _refresh_color_buttons(self) -> None:
         self._style_color_button(self.btn_color_valid, self._circle_color)
@@ -2295,7 +2495,7 @@ class MainWindow(QMainWindow):
             self._plot_number_color = "#1f77b4"
             self._plot_volume_color = "#e65100"
             self._refresh_plot_color_buttons()
-            self._set_combo_data(self.cmb_legend_loc, "lower right")
+            self._set_combo_data(self.cmb_legend_loc, "upper left")
             self._set_combo_data(self.cmb_metrics_loc, "upper right")
         finally:
             self._suppress_signals = False
@@ -2379,26 +2579,101 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _set_canvas_mode(self, mode: str) -> None:
+        was_crop = self.image_canvas.mode == "crop"
+        if mode == "crop" and self._image_rgb is None:
+            mode = "view"
+
+        if mode == "crop" and not was_crop:
+            self._pre_crop_margins = (
+                int(self.spn_crop_top.value()),
+                int(self.spn_crop_bottom.value()),
+                int(self.spn_crop_left.value()),
+                int(self.spn_crop_right.value()),
+            )
+
         self.image_canvas.set_mode(mode)
         btn_map = {
             "view": self.btn_mode_view,
             "calibrate": self.btn_mode_calib,
+            "crop": self.btn_mode_crop,
             "delete": self.btn_mode_del,
             "add": self.btn_mode_add,
         }
         if mode in btn_map:
             btn_map[mode].setChecked(True)
+        self._refresh_mode_icons()
+
+        is_crop = mode == "crop"
+        self.btn_apply_crop.setVisible(is_crop)
+        self.btn_cancel_crop.setVisible(is_crop)
 
         hints = {
-            "view": "Navigate mode: use the Matplotlib toolbar to zoom or pan.",
+            "view": "Navigate mode  •  Press Space to toggle circles",
             "calibrate": "Calibration mode: click both ends of the scale bar on the image.",
+            "crop": "Crop ROI: drag any of the 4 side bars, then click Apply Crop (or press Enter).",
             "delete": "Delete mode: click a false positive to remove it from statistics.",
             "add": "Add mode: click the center of a missed sphere and drag to its edge.",
         }
         self.lbl_mode_hint.setText(hints.get(mode, ""))
         if mode != "view":
             self.main_tabs.setCurrentIndex(0)
-        self._redraw_image_only(preserve_view=True)
+
+        if was_crop and not is_crop:
+            curr_margins = (
+                int(self.spn_crop_top.value()),
+                int(self.spn_crop_bottom.value()),
+                int(self.spn_crop_left.value()),
+                int(self.spn_crop_right.value()),
+            )
+            changed = self._pre_crop_margins is not None and curr_margins != self._pre_crop_margins
+            self._pre_crop_margins = None
+            if changed and self._image_rgb is not None:
+                self.run_analysis()
+                return
+            self._redraw_image_only(preserve_view=False)
+            return
+
+        self._redraw_image_only(preserve_view=not is_crop)
+
+    def _on_crop_margins_changed(self, top: int, bottom: int, left: int, right: int) -> None:
+        """Sync the 4 dragged side bars with the Scale -> ROI Cropping spinboxes in real time."""
+        self._suppress_signals = True
+        try:
+            self.spn_crop_top.setValue(top)
+            self.spn_crop_bottom.setValue(bottom)
+            self.spn_crop_left.setValue(left)
+            self.spn_crop_right.setValue(right)
+        finally:
+            self._suppress_signals = False
+
+        if self._image_rgb is not None:
+            fh, fw = self._image_rgb.shape[:2]
+            roi_w = max(1, fw - left - right)
+            roi_h = max(1, fh - top - bottom)
+            self.statusBar().showMessage(
+                f"Crop ROI: top={top}, bottom={bottom}, left={left}, right={right} px  "
+                f"→  {roi_w}×{roi_h} px  (Enter or Apply Crop to confirm)"
+            )
+
+    def _apply_crop_mode(self) -> None:
+        """Confirm the 4-bar crop, return to Navigate mode, and re-run analysis."""
+        if self.image_canvas.mode == "crop":
+            self._set_canvas_mode("view")
+
+    def _cancel_crop_mode(self) -> None:
+        """Restore pre-crop margins and exit Crop ROI mode without re-running analysis."""
+        if self._pre_crop_margins is not None:
+            t, b, l, r = self._pre_crop_margins
+            self._suppress_signals = True
+            try:
+                self.spn_crop_top.setValue(t)
+                self.spn_crop_bottom.setValue(b)
+                self.spn_crop_left.setValue(l)
+                self.spn_crop_right.setValue(r)
+            finally:
+                self._suppress_signals = False
+        if self.image_canvas.mode == "crop":
+            self._set_canvas_mode("view")
 
     def _on_calib_points_changed(self, _points: list) -> None:
         self._redraw_image_only(preserve_view=True)
@@ -2846,9 +3121,11 @@ class MainWindow(QMainWindow):
         n_rows = len(batch.image_results) + len(batch.errors) + 1
         self.tbl_batch.setRowCount(n_rows)
 
+        pal = get_palette(self._dark_mode)
         row_i = 0
         for res in batch.image_results:
             m = res.metrics
+            status_txt = "OK" if m.count > 0 else "0 detected"
             vals = [
                 res.image_name,
                 str(m.count),
@@ -2859,18 +3136,26 @@ class MainWindow(QMainWindow):
                 _fmt_len(m.dv50_um, unit),
                 _fmt_len(m.d32_um, unit),
                 _fmt_len(m.d43_um, unit),
-                "OK" if m.count > 0 else "0 detected",
+                status_txt,
             ]
             for c_idx, txt in enumerate(vals):
                 item = QTableWidgetItem(txt)
                 if c_idx == 0:
                     item.setData(Qt.ItemDataRole.UserRole, res.image_path)
+                elif c_idx == 9:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    f_s = item.font()
+                    f_s.setBold(True)
+                    item.setFont(f_s)
+                    item.setForeground(QColor(pal.success if m.count > 0 else pal.warning_text))
                 self.tbl_batch.setItem(row_i, c_idx, item)
             row_i += 1
 
         for err_path, err_msg in batch.errors:
             self.tbl_batch.setItem(row_i, 0, QTableWidgetItem(Path(err_path).name))
-            self.tbl_batch.setItem(row_i, 9, QTableWidgetItem(f"Error: {err_msg}"))
+            err_item = QTableWidgetItem(f"Error: {err_msg}")
+            err_item.setForeground(QColor(pal.danger_text))
+            self.tbl_batch.setItem(row_i, 9, err_item)
             row_i += 1
 
         gm = batch.global_metrics
@@ -2907,6 +3192,7 @@ class MainWindow(QMainWindow):
             title=f"Global Aggregated Distribution ({len(batch.image_results)} images)",
             compact_text=True,
             roi_shape=uniform_roi,
+            dark_theme=self._dark_mode,
         )
         self.batch_dist_canvas.reset_nav_history()
         self.batch_dist_canvas.refresh()
@@ -3031,6 +3317,172 @@ class MainWindow(QMainWindow):
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
         self._apply_windows_taskbar_icon()
+
+    # ------------------------------------------------------------------
+    # Theme Switching (Light / Dark), Drag & Drop, and Keyboard Shortcuts
+    # ------------------------------------------------------------------
+
+    def _refresh_mode_icons(self) -> None:
+        """Keep segmented mode pill icons high-contrast for checked vs unchecked states."""
+        pal = get_palette(self._dark_mode)
+        active_fg = "#0b1120" if pal.is_dark else "#ffffff"
+        inactive_fg = pal.text_secondary
+        for btn, name in (
+            (self.btn_mode_view, "cursor"),
+            (self.btn_mode_calib, "ruler"),
+            (self.btn_mode_crop, "crop"),
+            (self.btn_mode_del, "trash"),
+            (self.btn_mode_add, "plus-circle"),
+        ):
+            btn.setIcon(svg_icon(name, active_fg if btn.isChecked() else inactive_fg, 14))
+
+    def toggle_theme(self) -> None:
+        """Toggle between Light and Dark UI themes instantaneously."""
+        self.apply_theme(dark=not self._dark_mode)
+
+    def apply_theme(self, dark: bool = False) -> None:
+        """Apply Light or Dark QSS, re-tint all vector SVG icons, and sync Matplotlib canvases."""
+        self._dark_mode = bool(dark)
+        pal = get_palette(self._dark_mode)
+        app = QApplication.instance()
+        if app is not None:
+            app.setPalette(build_qt_palette(self._dark_mode))
+        self.setStyleSheet(build_stylesheet(self._dark_mode))
+
+        # Re-tint toolbar actions & semantic buttons with crisp vector icons
+        icon_fg = pal.text_primary
+        primary_fg = "#0b1120" if pal.is_dark else "#ffffff"
+        teal_fg = "#042f2e" if pal.is_dark else "#ffffff"
+        success_fg = "#052e16" if pal.is_dark else "#ffffff"
+
+        self.act_open.setIcon(svg_icon("folder-open", icon_fg, 16))
+        self.act_prev_img.setIcon(svg_icon("chevron-left", icon_fg, 16))
+        self.act_next_img.setIcon(svg_icon("chevron-right", icon_fg, 16))
+        self.act_load_params.setIcon(svg_icon("upload", icon_fg, 16))
+        self.act_save_params.setIcon(svg_icon("save", icon_fg, 16))
+
+        self.btn_run.setIcon(svg_icon("play", primary_fg, 14))
+        self.btn_autotune.setIcon(svg_icon("sparkles", teal_fg, 15))
+        self.btn_export.setIcon(svg_icon("download", success_fg, 15))
+        self.btn_theme.setIcon(svg_icon("sun" if self._dark_mode else "moon", pal.text_secondary, 16))
+        self.btn_theme.setToolTip(
+            "Switch to Light theme" if self._dark_mode else "Switch to Dark theme"
+        )
+
+        # Interactive mode pill icons (contrast-aware for active checked pill)
+        self._refresh_mode_icons()
+        self.btn_reset_edits.setIcon(svg_icon("rotate-ccw", pal.text_secondary, 14))
+        if hasattr(self, "btn_reset_style"):
+            self.btn_reset_style.setIcon(svg_icon("rotate-ccw", pal.text_secondary, 13))
+        if hasattr(self, "btn_choose_batch_dir"):
+            self.btn_choose_batch_dir.setIcon(svg_icon("folder-open", icon_fg, 15))
+        if hasattr(self, "btn_run_batch"):
+            self.btn_run_batch.setIcon(svg_icon("play", primary_fg, 14))
+        if hasattr(self, "btn_export_batch"):
+            self.btn_export_batch.setIcon(svg_icon("download", success_fg, 15))
+
+        # Re-render round color swatch dots with theme-matched border
+        self._refresh_color_buttons()
+        self._refresh_plot_color_buttons()
+
+        # Sync embedded Matplotlib canvases & redraw active plots
+        self.image_canvas.apply_theme(self._dark_mode)
+        self.dist_canvas.apply_theme(self._dark_mode)
+        if hasattr(self, "batch_dist_canvas"):
+            self.batch_dist_canvas.apply_theme(self._dark_mode)
+
+        if self._current_result is not None:
+            self._redraw_visuals(preserve_view=True)
+        if self._batch_result is not None and hasattr(self, "batch_dist_canvas"):
+            roi_shapes = {
+                (r.roi_bounds[1] - r.roi_bounds[0], r.roi_bounds[3] - r.roi_bounds[2])
+                for r in self._batch_result.image_results
+            }
+            uniform_roi = next(iter(roi_shapes)) if len(roi_shapes) == 1 else None
+            draw_distribution(
+                self.batch_dist_canvas.ax,
+                self._batch_result.all_particles,
+                self._batch_result.global_metrics,
+                self._batch_result.params,
+                title=f"Global Aggregated Distribution ({len(self._batch_result.image_results)} images)",
+                compact_text=True,
+                roi_shape=uniform_roi,
+                dark_theme=self._dark_mode,
+            )
+            self.batch_dist_canvas.refresh()
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # type: ignore[override]
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile():
+                    suf = Path(url.toLocalFile()).suffix.lower()
+                    if suf in {".bmp", ".png", ".tif", ".tiff", ".jpg", ".jpeg", ".json"}:
+                        event.acceptProposedAction()
+                        return
+        event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:  # type: ignore[override]
+        if not event.mimeData().hasUrls():
+            return
+        for url in event.mimeData().urls():
+            if not url.isLocalFile():
+                continue
+            fpath = Path(url.toLocalFile())
+            suf = fpath.suffix.lower()
+            if suf == ".json":
+                try:
+                    raw = json.loads(fpath.read_text(encoding="utf-8"))
+                    param_dict = raw.get("params", raw) if isinstance(raw, dict) else {}
+                    self.apply_params(DetectionParams.from_dict(param_dict))
+                    self.statusBar().showMessage(f"Loaded parameters from dropped file: {fpath.name}")
+                except Exception as exc:
+                    QMessageBox.critical(self, "JSON Error", f"Failed to load parameters:\n{exc}")
+                event.acceptProposedAction()
+                return
+            if suf in {".bmp", ".png", ".tif", ".tiff", ".jpg", ".jpeg"}:
+                self.load_image_from_path(fpath)
+                self.main_tabs.setCurrentIndex(0)
+                event.acceptProposedAction()
+                return
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
+        mods = event.modifiers()
+        key = event.key()
+        focused = self.focusWidget()
+        in_text_input = isinstance(focused, (QSpinBox, QDoubleSpinBox, QComboBox))
+
+        if mods == Qt.KeyboardModifier.ControlModifier:
+            if key == Qt.Key.Key_T and self.btn_autotune.isEnabled():
+                self.open_autotune_dialog()
+                event.accept()
+                return
+            if key == Qt.Key.Key_E and self.btn_export.isEnabled():
+                self.export_single_dialog()
+                event.accept()
+                return
+        elif mods == Qt.KeyboardModifier.NoModifier and not in_text_input:
+            if self.image_canvas.mode == "crop":
+                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                    self._apply_crop_mode()
+                    event.accept()
+                    return
+                if key == Qt.Key.Key_Escape:
+                    self._cancel_crop_mode()
+                    event.accept()
+                    return
+            if key == Qt.Key.Key_Space and self._current_result is not None and not isinstance(focused, QPushButton):
+                self.chk_show_circles.setChecked(not self.chk_show_circles.isChecked())
+                event.accept()
+                return
+            if key == Qt.Key.Key_Left and self.act_prev_img.isEnabled():
+                self._step_sibling(-1)
+                event.accept()
+                return
+            if key == Qt.Key.Key_Right and self.act_next_img.isEnabled():
+                self._step_sibling(1)
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         """Cleanly cancel and wait for any running background workers before exiting."""

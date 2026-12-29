@@ -4,6 +4,31 @@ All notable changes to **PySphero** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-29
+
+### Added
+- **Modern Light & Dark UI Design System (`pysphero/gui/theme.py`, `pysphero/assets/icons/`)**:
+  - Instant **Light / Dark theme toggle** in the top toolbar with cohesive slate/navy/teal palettes, synchronized `QPalette`, rounded cards, underline tabs, semantic action buttons (`Analyze`, `Auto-Tune…`, `Export…`), and slim scrollbars.
+  - Zero-dependency inline 24×24 vector SVG icon library (rendered via `PySide6.QtSvg` at HiDPI 1×/2×) for all toolbar actions, segmented mode pills, and embedded Matplotlib navigation buttons (`Home`, `Back`, `Forward`, `Pan`, `Zoom`, `Save`), plus custom crisp chevron arrow SVGs on all spinboxes and dropdowns.
+  - **Welcome Empty-State & Drag-and-Drop**: clean welcome dropzone shown before opening an image (with 1-click launchers for bundled OM & SEM examples), plus window-wide drag-and-drop for microscopy images and saved parameter JSON files.
+  - **Keyboard Shortcuts**: `Ctrl+O` (Open), `Ctrl+S` (Save parameters), `Ctrl+T` (Auto-Tune), `Ctrl+E` (Export), `Space` (toggle circle outlines), `←` / `→` (previous/next image in folder), and `Enter` / `Esc` during interactive ROI cropping.
+- **Interactive 4-Edge Draggable ROI Crop Mode (`pysphero/gui/canvas.py`, `pysphero/gui/main_window.py`)**:
+  - Accessible from the segmented mode bar (**Crop ROI**) or from **Scale → ROI Cropping → Crop on Image**.
+  - Displays the full uncropped image with 4 draggable cyan edge bars (with centered grab handles, hover highlight, resize cursors, and shaded excluded curtains) synchronized live with `Crop top / bottom / left / right`, plus **Apply Crop** (`Enter`) and **Cancel** (`Esc`).
+
+### Changed
+- **Visual Analysis Layout & Classic Scientific Figures (`pysphero/gui/main_window.py`, `pysphero/gui/canvas.py`, `pysphero/plotting.py`)**:
+  - Restored classic publication-ready 4-spine white Matplotlib figures while keeping the clean, decluttered vector SVG navigation toolbars (with unused `Subplots` and `Customize` buttons hidden).
+  - Dynamically sized the image canvas to the micrograph's aspect ratio so the **Detection & Quality Control table** (`Valid Spheres`, `Border Excluded`, `Alignment A`, `Coverage C`, `Quality Q`, with traffic-light semantic coloring) sits directly underneath and horizontally centered with the micrograph.
+  - Redesigned the **Overlay** style bar with neutral circular color-swatch buttons (`Valid`, `Border`, `Manual`) and modernized segmented mode pills (`Navigate`, `Calibrate`, `Crop ROI`, `Delete`, `Add Sphere`).
+  - Renamed toolbar actions to **Load parameters** and **Save parameters**, with refined spacing between `Auto-recompute` and `Analyze`.
+  - Changed the default distribution **Legend position** to **`Upper left`** (`pysphero/models.py`, `pysphero/plotting.py`, `pysphero/gui/main_window.py`), and switched the **Metrics box** and low-sample warning badge to `matplotlib.offsetbox.AnchoredText` with identical point padding (`0.00 px` top-edge alignment with `ax.legend` across all window sizes, font sizes, and export DPIs).
+  - Updated README screenshot to `docs/images/pysphero_screenshot.png` showcasing the v0.6.0 interface.
+
+### Fixed
+- **Qt Ampersand Mnemonic Rendering (`pysphero/gui/main_window.py`, `pysphero/gui/autotune_dialog.py`, `pysphero/gui/batch_export_dialog.py`)**: escaped literal `&` as `&&` in 9 tab, group-box, and checkbox titles (including `2. Metrics & Particles`), preventing Qt from hiding `&` and underlining the following space as `_`.
+- **Dark-Mode Dialog & Scroll-Area Styling (`pysphero/gui/autotune_dialog.py`, `pysphero/gui/theme.py`)**: removed hardcoded light-only inline styles so Auto-Tune dialogs and sidebar scroll areas adapt cleanly in both Light and Dark modes.
+
 ## [0.5.0] - 2026-12-28
 
 ### Added

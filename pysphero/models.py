@@ -153,7 +153,7 @@ class DetectionParams:
     plot_font_size: float = 10.0
     plot_number_color: str = "#1f77b4"
     plot_volume_color: str = "#e65100"
-    plot_legend_loc: str = "lower right"  # "lower right", "upper right", "upper left", "lower left", "best", "none"
+    plot_legend_loc: str = "upper left"  # "upper left", "lower right", "upper right", "lower left", "best", "none"
     plot_metrics_loc: str = "upper right"  # "upper right", "upper left", "lower right", "lower left", "none"
 
     # Circle overlay style (visual preview & PNG export)

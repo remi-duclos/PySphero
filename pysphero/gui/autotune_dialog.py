@@ -70,16 +70,16 @@ class AutoTuneConfigDialog(QDialog):
             "<b>3. Continuous Local Polish:</b> Fine ±½-step threshold & post-filter optimization on the winning engine."
         )
         lbl_steps.setWordWrap(True)
-        lbl_steps.setStyleSheet("color: #37474f; font-size: 11px;")
+        lbl_steps.setObjectName("modeHint")
         iv.addWidget(lbl_steps)
 
         self.lbl_eta = QLabel()
-        self.lbl_eta.setStyleSheet("color: #1565c0; font-weight: 600; margin-top: 4px;")
+        self.lbl_eta.setStyleSheet("font-weight: 600; margin-top: 4px;")
         iv.addWidget(self.lbl_eta)
         layout.addWidget(grp_info)
 
         # Scope & radius bounds
-        grp_opts = QGroupBox("Scope & Constraints")
+        grp_opts = QGroupBox("Scope && Constraints")
         ov = QVBoxLayout(grp_opts)
 
         scope_row = QHBoxLayout()
@@ -164,9 +164,7 @@ class AutoTuneResultDialog(QDialog):
             f"Initial radius probe: {d.est_min_r}–{d.est_max_r} px ({d.radius_source})"
         )
         summary.setWordWrap(True)
-        summary.setStyleSheet(
-            "background: #f0f4f8; border: 1px solid #cfd8dc; border-radius: 5px; padding: 8px;"
-        )
+        summary.setObjectName("summaryBanner")
         layout.addWidget(summary)
 
         hint = QLabel(
@@ -174,7 +172,7 @@ class AutoTuneResultDialog(QDialog):
             "Click any row below to preview another engine live on your image:"
         )
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: #455a64;")
+        hint.setObjectName("modeHint")
         layout.addWidget(hint)
 
         self.tbl_podium = QTableWidget(len(result.engine_podium), 6, self)
@@ -234,7 +232,8 @@ class AutoTuneResultDialog(QDialog):
                 font = item.font()
                 font.setBold(True)
                 item.setFont(font)
-                item.setBackground(QColor("#e8f5e9"))
+                is_dark = bool(getattr(self.parent(), "_dark_mode", False))
+                item.setBackground(QColor("#0f2f1f" if is_dark else "#dcfce7"))
             self.tbl_podium.setItem(row_i, col_i, item)
 
     def _on_row_clicked(self, row_i: int, _col_i: int) -> None:

@@ -63,7 +63,7 @@ class BatchExportDialog(QDialog):
             "Aggregated metrics CSV (Valid particle count, Border-excluded, Mean diameter, Dn/Dv, …)"
         )
         self.chk_report_json = QCheckBox(
-            "Batch JSON report (full metrics & exact reproducible parameters)"
+            "Batch JSON report (full metrics && exact reproducible parameters)"
         )
         for chk in (
             self.chk_global_dist,

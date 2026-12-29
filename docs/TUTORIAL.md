@@ -25,13 +25,13 @@ This guide walks through a complete analysis workflow in **PySphero** and docume
 ## 1. Typical Workflow (5 Minutes)
 
 1. **Launch PySphero** (`launch.bat` on Windows or `python run.py`).
-2. **Open a representative image** (`Ctrl+O` or **Open Image…**). You can test immediately with `examples/OM_emulsion_droplets.bmp` or `examples/SEM_capsules.png`.
+2. **Open a representative image**: drag & drop any micrograph (or saved parameter JSON) directly onto the welcome screen, press `Ctrl+O` (**Open**), or click **Try OM Example** / **Try SEM Example** on the welcome card to test immediately with `examples/OM_emulsion_droplets.bmp` or `examples/SEM_capsules.png`.
 3. **Set the spatial scale** in the **Scale** tab: select a saved preset, click **Apply Metadata** if TIFF/ImageJ/OME resolution tags were detected, or click **Calibrate (2 clicks)** and measure the scale bar directly on the micrograph.
-4. **Crop out scale bars or data banners** using **Crop bottom** (e.g., `100 px` on `OM_emulsion_droplets.bmp`, or the height of an SEM/TEM data bar).
-5. **Tune Preprocessing & Detection** while inspecting the green circles on the left canvas. Toggle **Show preprocessed image (grayscale)** in the **Preproc.** tab if you need to see exactly what the detector receives.
-6. **Refine manually (optional)**: switch to **Delete Particle (click)** or **Add Sphere (click+drag)** for edge cases.
+4. **Crop out scale bars or data banners**: click **Crop ROI** (or **Crop on Image** in the **Scale** tab) and drag any of the 4 side bars directly on the full image, then click **Apply Crop** (or press `Enter`) — or type exact values in **Crop top / bottom / left / right**.
+5. **Tune Preprocessing & Detection** (or click **Auto-Tune…**, `Ctrl+T`) while inspecting the circles and live Quality Control table (`N`, `A`, `C`, `Q`) centered beneath the micrograph. Press `Space` at any time to toggle circle outlines, or check **Show preprocessed image (grayscale)** in the **Preproc.** tab.
+6. **Refine manually (optional)**: switch to **Delete** or **Add Sphere** in the mode bar for edge cases.
 7. **Scale up to a full sample**: once satisfied on 1–2 representative micrographs, open the **3. Batch Processing** tab, select the sample folder, and aggregate hundreds/thousands of spheres for statistically robust $D_{10}/D_{50}/D_{90}$ metrics.
-8. **Export**: click **Export Results** (or **Export Batch…**) to save raw CSVs, JSON reports containing every exact parameter, and 600 dpi PNG plots.
+8. **Export**: click **Export…** (`Ctrl+E`) or **Export Batch…** to save raw CSVs, JSON reports containing every exact parameter, and 600 dpi PNG plots.
 
 ---
 
@@ -39,14 +39,15 @@ This guide walks through a complete analysis workflow in **PySphero** and docume
 
 | Control | Shortcut / Behavior |
 | --- | --- |
-| **Open Image…** | `Ctrl+O` — Opens `.bmp`, `.png`, `.tif`, `.tiff`, `.jpg`, `.jpeg` (including 16-bit microscopy TIFFs and Unicode paths). |
-| **◀ Previous / Next ▶** | Steps directly to the previous or next image in the same folder using current parameters. |
-| **Load Parameters JSON…** | Opens directly in the `parameters/` folder to load a saved parameter profile — also accepts any previously exported `*_report.json` or `*_batch_report.json` file. |
-| **Save Parameters JSON…** | Saves all current scale, ROI, preprocessing, detection, metrology, and circle style parameters to a user-named JSON file inside `parameters/` for reproducible lab protocols. |
-| **Auto-recompute** | When checked, automatically re-runs analysis in a background thread (`260 ms` debounce) whenever a parameter changes. Uncheck on very large images if you prefer to adjust several fields before clicking **Analyze Now**. |
-| **Analyze Now** | Immediately triggers detection with the current parameters. |
-| **Auto-Tune…** | Opens PySphero's unified physics-guided Auto-Tune wizard (3-stage Sobol exploration, full-resolution refinement, and local polish) to automatically optimize preprocessing, detection engine, and parameters using the exact same `A`, `C`, `Q` quality score shown in Tab 1. |
-| **Export Results (CSV + JSON + PNG)** | Exports raw particle data, a full JSON report, a combined annotated figure, and a 600 dpi distribution figure. See [EXPORT_FORMAT.md](EXPORT_FORMAT.md). |
+| **Open** | `Ctrl+O` (or drag & drop anywhere) — Opens `.bmp`, `.png`, `.tif`, `.tiff`, `.jpg`, `.jpeg` (including 16-bit microscopy TIFFs and Unicode paths). |
+| **Prev / Next** | `←` / `→` — Steps directly to the previous or next image in the same folder using current parameters. |
+| **Load parameters** | Opens directly in the `parameters/` folder to load a saved parameter profile (you can also drag & drop any `.json` profile or exported `*_report.json` file onto the window). |
+| **Save parameters** | `Ctrl+S` — Saves all current scale, ROI, preprocessing, detection, metrology, and overlay/plot style parameters to a user-named JSON file inside `parameters/`. |
+| **Auto-recompute** | When checked, automatically re-runs analysis in a background thread (`260 ms` debounce) whenever a parameter changes. Uncheck on very large images if you prefer to adjust several fields before clicking **Analyze**. |
+| **Analyze** | Immediately triggers detection with the current parameters. |
+| **Auto-Tune…** | `Ctrl+T` — Opens PySphero's unified physics-guided Auto-Tune wizard (3-stage Sobol exploration, full-resolution refinement, and local polish) to automatically optimize preprocessing, detection engine, and parameters using the exact same `A`, `C`, `Q` quality score shown in Tab 1. |
+| **Export…** | `Ctrl+E` — Exports raw particle data, a full JSON report, a combined annotated figure, and a 600 dpi distribution figure. See [EXPORT_FORMAT.md](EXPORT_FORMAT.md). |
+| **Light / Dark theme toggle** | Moon/Sun icon on the far right — Switches instantaneously between PySphero's Light and Dark desktop themes while keeping scientific Matplotlib plots crisp and publication-ready. |
 
 ---
 
@@ -68,7 +69,8 @@ This guide walks through a complete analysis workflow in **PySphero** and docume
 | Parameter | Default | Range | Description & Guidance |
 | --- | --- | --- | --- |
 | **Crop top / bottom / left / right** | `0 px` | `0` – `10000 px` | Number of pixels removed from each edge before analysis. **Crop bottom** is especially useful to remove SEM/TEM metadata bars or optical scale bar overlays so they never trigger false detections. |
-| **Reset ROI (Full Image)** | — | — | Resets all four crop margins to `0 px`. |
+| **Crop on Image** | — | Interactive | Enters **Crop ROI** mode on the full uncropped image with 4 draggable cyan edge bars and shaded excluded regions. Drag any bar to adjust margins live, then click **Apply Crop** (`Enter`) or **Cancel** (`Esc`). |
+| **Reset ROI** | — | — | Resets all four crop margins to `0 px`. |
 
 > **Safety guard:** If crop margins exceed image dimensions, PySphero displays a warning and safely falls back to the full image.
 
@@ -226,7 +228,7 @@ Changes here update the distribution plot instantaneously (and are saved in JSON
 | --- | --- | --- | --- |
 | **Text size** | `10.0 pt` | `6.0` – `20.0 pt` | Scales axis labels, ticks, legend, metrics box, and warning badge consistently for screen readability or publication figures. |
 | **Curve colors (Number / Volume)** | Blue (`#1f77b4`) / Orange (`#e65100`) | Color picker | Customizes the histogram fill and KDE curve colors for the Number and Volume ($d^3$) distributions. |
-| **Legend position** | `Lower right` | `Lower right`, `Upper right`, `Upper left`, `Lower left`, `Best (auto)`, `Hidden` | Moves or hides the histogram/KDE legend so it never overlaps your distribution curve. |
+| **Legend position** | `Upper left` | `Upper left`, `Upper right`, `Lower right`, `Lower left`, `Best (auto)`, `Hidden` | Moves or hides the histogram/KDE legend (top-aligned with the Metrics box across all window sizes and export DPIs). |
 | **Metrics box** | `Upper right` | `Upper right`, `Upper left`, `Lower right`, `Lower left`, `Hidden` | Moves or hides the overlaid summary metrics box (`N`, $d_{\text{mean}}$, $D_n$, $D_v$, $D[3,2]$, $D[4,3]$). |
 | **Reset Plot Style** | — | Button | Restores default font size, colors, and box positions. |
 
@@ -237,26 +239,27 @@ Changes here update the distribution plot instantaneously (and are saved in JSON
 Located at the top of **1. Visual Analysis**:
 
 ### Interactive Modes
-- **Navigate (Zoom/Pan)**: default mode; use the Matplotlib toolbar icons to zoom, pan, or reset view. Your current zoom level is preserved while tuning parameters on the same image.
-- **Calibrate Scale (2 clicks)**: click the two ends of a scale bar → enter its real length in µm → updates **Active scale**.
-- **Delete Particle (click)**: click inside or near any false positive circle to remove it and immediately recalculate metrics.
-- **Add Sphere (click+drag)**: click at the center of a missed sphere and drag outward to its boundary to add a manual sub-pixel measurement (tagged `source = manual` in CSV exports).
+- **Navigate**: default mode; use the vector Matplotlib toolbar icons (`Home`, `Back`, `Forward`, `Pan`, `Zoom`, `Save`) to zoom, pan, or reset view. Your current zoom level is preserved while tuning parameters on the same image.
+- **Calibrate**: click the two ends of a scale bar → enter its real length in the selected **Scale unit** → updates **Active scale**.
+- **Crop ROI**: displays the full uncropped micrograph with 4 draggable edge bars (with centered grab handles and shaded excluded zones); adjust any side live, then click **Apply Crop** (or press `Enter`) to confirm, or **Cancel** (`Esc`) to restore the previous ROI.
+- **Delete**: click inside or near any false positive circle to remove it and immediately recalculate metrics.
+- **Add Sphere**: click at the center of a missed sphere and drag outward to its boundary to add a manual sub-pixel measurement (tagged `source = manual` in CSV exports).
 - **Reset Edits**: re-runs automatic detection and clears manual additions/deletions.
 
 ### Live Detection & Quality Control Table (`N`, `Border`, `A`, `C`, `Q`)
-Directly beneath the annotated micrograph in **1. Visual Analysis** (and with full descriptions in **2. Metrics & Particles**), PySphero displays a compact **Current vs. Previous** table whenever you adjust parameters:
+Directly beneath and centered with the annotated micrograph in **1. Visual Analysis** (and with full descriptions in **2. Metrics & Particles**), PySphero displays a compact **Current vs. Previous** table with semantic color-coded indicators whenever you adjust parameters:
 - **Valid Spheres (`N`) & Border Excluded**: active particle count (including manual additions) and border-clipped spheres.
 - **`A` (Radial Alignment, `0–1`)**: magnitude-weighted bilinear gradient alignment along circle boundaries (`> 0.75` is strong; watch it climb when enabling *Sub-pixel radial edge refinement* on brightfield droplets).
 - **`C` (Edge Coverage, `0–1`)**: smooth Hill edge support above the adaptive noise/contrast floor (drops if background noise triggers ghost circles).
 - **`Q` (Unified Quality Score)**: smooth $C^\infty$ composite score combining `A`, `C`, 6-of-8 octant angular isotropy (rejects aggregates & partial arcs while tolerating touching neighbors), contrast SNR, and a spatial overlap conservation penalty. Identical to the score optimized by **Auto-Tune** — on the **same micrograph**, aim for higher `Q` together with high `A` and `C`.
 
 ### Circle Overlay Style (Instant In-Place Updates)
-- **Valid / Border / Manual color buttons**: open the native color picker for each sphere category.
+- **Valid / Border / Manual color swatch buttons**: open the native color picker for each sphere category.
 - **Opacity (`0.05`–`1.00`)**: slider + spinbox adjusting circle stroke transparency in real time without re-running detection or re-rendering the histogram.
-- **Linewidth (`0.3`–`8.0 pt`)**: controls circle stroke thickness.
-- **Circles**: toggles sphere circle outlines on or off in place (useful to inspect the raw micrograph cleanly).
+- **Width (`0.3`–`8.0 pt`)**: controls circle stroke thickness.
+- **Circles**: toggles sphere circle outlines on or off in place (shortcut: `Space`, useful to inspect the raw micrograph cleanly).
 - **Centers (+)**: toggles center crosshair markers on or off independently from circle outlines.
-- **Default Style**: restores the default high-visibility palette (`#39ff14`, `#ff9800`, `#00e5ff`, opacity `0.88`, linewidth `1.5 pt`, circles & centers visible).
+- **Reset**: restores the default high-visibility palette (`#39ff14`, `#ff9800`, `#00e5ff`, opacity `0.88`, linewidth `1.5 pt`, circles & centers visible).
 
 ---
 

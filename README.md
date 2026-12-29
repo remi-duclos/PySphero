@@ -5,7 +5,7 @@
 <h1 align="center">PySphero</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.5.0-blue.svg" alt="Version" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.0-blue.svg" alt="Version" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.10%2B-3776ab.svg" alt="Python" /></a>
   <a href="requirements.txt"><img src="https://img.shields.io/badge/GUI-PySide6%20(Qt6)-41cd52.svg" alt="GUI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT" /></a>
@@ -16,10 +16,10 @@
 Built with Python, OpenCV, scikit-image, Astropy, KDEpy, and PySide6, PySphero combines sub-pixel sphere detection, rigorous number- and volume-weighted metrology, interactive visual QA, and multi-image batch processing in a lightweight native desktop interface.
 
 <p align="center">
-  <img src="docs/images/pysphero_screenshot.jpg" alt="PySphero Visual Analysis Screenshot" width="100%" />
+  <img src="docs/images/pysphero_screenshot.png" alt="PySphero Visual Analysis Screenshot" width="100%" />
 </p>
 <p align="center">
-  <em>Automated detection of 1,886 emulsion droplets in optical microscopy with sub-pixel Hough ALT, border exclusion, and positive-support KDE.</em>
+  <em>Automated detection of 2,467 emulsion droplets in optical microscopy (A = 0.930, C = 0.958, Q = 1812.8) with border exclusion, live quality control, and positive-support KDE.</em>
 </p>
 
 ---
@@ -61,7 +61,7 @@ Built with Python, OpenCV, scikit-image, Astropy, KDEpy, and PySide6, PySphero c
   - **Volume-weighted ($d^3$)**: $D_{v10}$, $D_{v50}$, $D_{v90}$, $\text{Span}_v$, Sauter $D[3,2]$, De Brouckere $D[4,3]$.
   - **ISO 13322-1 Miles-Lantuéjoul Border Correction**: optional inverse-probability weighting $w_i = W H / ((W - d_i)(H - d_i))$ eliminating frame-edge sampling bias against large spheres across both Number and Volume metrics, histograms, and KDEs.
   - **Adaptive Histograms & Positive-Support KDE ($d > 0$)**: Bayesian Blocks / Freedman-Diaconis / Scott + log-space or zero-reflected KDE (Silverman / ISJ) + sample-size warning ($N < 200$).
-- **Fluid Interactive UI & Live Quality Feedback**: background `QThread` detection, vectorized `PatchCollection` overlays, live in-place circle styling (**color**, **opacity**, **linewidth**, **centers**), live unsupervised detection quality metrics (**`A`** radial alignment, **`C`** edge coverage, **`Q`** composite score with previous-run comparison), 2-click scale bar calibration, click-to-delete false positives, and click-and-drag manual sphere addition.
+- **Modern Light & Dark Desktop UI & Interactive Visual QA**: cohesive Light/Dark theme switcher with inline vector SVG icons, welcome dropzone screen with 1-click example launchers, drag-and-drop for micrographs & JSON profiles, keyboard shortcuts (`Ctrl+O`, `Ctrl+S`, `Ctrl+T`, `Ctrl+E`, `Space`, `←`/`→`), background `QThread` detection, vectorized `PatchCollection` overlays with circular color swatches, live unsupervised detection quality table (**`A`**, **`C`**, **`Q`**) centered directly beneath the micrograph, 2-click scale bar calibration, **interactive 4-edge draggable ROI crop bars**, click-to-delete false positives, and click-and-drag manual sphere addition.
 - **Batch Mode & Reproducible Exports**: aggregate statistics across folders of micrographs and export raw CSVs, per-image summaries, full JSON reports (including all exact parameters), and 600 dpi PNG figures.
 
 ---
@@ -126,7 +126,7 @@ PySphero/
 │   ├── METROLOGY.md                # Mathematical definitions & KDE reference
 │   └── EXPORT_FORMAT.md            # Export file schemas & pandas examples
 ├── pysphero/
-│   ├── assets/                     # Application logo PNG & multi-size Windows ICO
+│   ├── assets/                     # Application logo PNG, multi-size Windows ICO & crisp chevron SVGs
 │   ├── models.py                   # JSON-serializable dataclasses
 │   ├── image_io.py                 # RGB loading (Unicode-safe), TIFF/EXIF scale, ROI crop
 │   ├── detection.py                # Preprocessing, Hough ALT, EDCircles NFA, Watershed v2, radial refine, cKDTree NMS
@@ -139,9 +139,10 @@ PySphero/
 │   ├── presets.py                  # Persistent calibration presets (OM/SEM/TEM)
 │   └── gui/
 │       ├── main_window.py          # Main PySide6 desktop window
+│       ├── theme.py                # Light & Dark QSS design system + inline SVG icon library
 │       ├── autotune_dialog.py      # Auto-Tune configuration & live engine podium dialogs
 │       ├── batch_export_dialog.py  # Selectable aggregated & per-image batch export dialog
-│       ├── canvas.py               # Interactive Matplotlib canvases
+│       ├── canvas.py               # Interactive Matplotlib canvases (4-bar crop, calib, add/delete)
 │       └── batch_worker.py         # Background QThread workers
 ├── examples/
 │   ├── OM_emulsion_droplets.bmp    # Sample optical micrograph (emulsion droplets)
